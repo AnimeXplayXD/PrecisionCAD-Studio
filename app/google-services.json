@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "757372055587",
+    "project_id": "precisioncad-studio-e1180",
+    "storage_bucket": "precisioncad-studio-e1180.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:757372055587:android:f10a226bab52f2fcf60196",
+        "android_client_info": {
+          "package_name": "com.precisioncad.studio"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB4UrIBu-V1ESqtHUpPOXKDUSoJ4w1M5Ac"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
