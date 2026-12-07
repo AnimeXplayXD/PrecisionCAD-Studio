@@ -281,3 +281,6 @@ For a complete breakdown of rendering passes and state ownership, see [`docs/ARC
 ## Project Status and Issue Reporting
 
 PrecisionCAD Studio is an actively maintained Android 2D CAD application. Defect reports, reproducibility notes, and technical discussions can be submitted through the repository's [GitHub Issues](https://github.com/AnimeXplayXD/PrecisionCAD-Studio/issues) page when accessible to your account.
+
+
+For development progress on the opt-in mesh viewport and its validation limits, see [3D viewport prototype](docs/3D_VIEWPORT_PREVIEW.md). The stable drafting and external import formats described above retain their current scope.

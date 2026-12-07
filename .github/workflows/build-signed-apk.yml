@@ -362,6 +362,62 @@ jobs:
               --tests 'com.precisioncad.studio.CadIncomingDocumentRouterTest' \
               --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
 
+      - name: Run Unit Tests (CadNativeDocumentTest)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-gradle-diagnostics.sh \
+            --watchdog-seconds 120 \
+            --hard-timeout-seconds 780 \
+            --label CadNativeDocumentTest \
+            --class-fqcn com.precisioncad.studio.CadNativeDocumentTest -- \
+            ./gradlew :app:testDebugUnitTest \
+              --tests 'com.precisioncad.studio.CadNativeDocumentTest' \
+              --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
+
+      - name: Run Unit Tests (CadScene3DTest)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-gradle-diagnostics.sh \
+            --watchdog-seconds 120 \
+            --hard-timeout-seconds 780 \
+            --label CadScene3DTest \
+            --class-fqcn com.precisioncad.studio.CadScene3DTest -- \
+            ./gradlew :app:testDebugUnitTest \
+              --tests 'com.precisioncad.studio.CadScene3DTest' \
+              --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
+
+      - name: Run Unit Tests (CadViewport3DTest)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-gradle-diagnostics.sh \
+            --watchdog-seconds 120 \
+            --hard-timeout-seconds 780 \
+            --label CadViewport3DTest \
+            --class-fqcn com.precisioncad.studio.CadViewport3DTest -- \
+            ./gradlew :app:testDebugUnitTest \
+              --tests 'com.precisioncad.studio.CadViewport3DTest' \
+              --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
+
+      - name: Run Unit Tests (CadProjectPackageTest)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-gradle-diagnostics.sh \
+            --watchdog-seconds 120 \
+            --hard-timeout-seconds 780 \
+            --label CadProjectPackageTest \
+            --class-fqcn com.precisioncad.studio.CadProjectPackageTest -- \
+            ./gradlew :app:testDebugUnitTest \
+              --tests 'com.precisioncad.studio.CadProjectPackageTest' \
+              --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
+
       - name: Run Robolectric UI Tests (ExternalCadImportRobolectricTest)
         timeout-minutes: 15
         shell: bash

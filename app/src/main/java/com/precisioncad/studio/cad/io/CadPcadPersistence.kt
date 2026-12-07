@@ -1,5 +1,7 @@
 package com.precisioncad.studio.cad.io
 
+import com.precisioncad.studio.cad.document.CadDocument
+import com.precisioncad.studio.cad.model3d.Model3DScene
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -353,6 +355,7 @@ object CadPcadPersistence {
      * Serializes [doc] into a versioned `.pcad` JSON string with exact double-precision coordinates.
      */
     fun serializeToPcadJson(doc: PcadProjectDocument): String {
+        require(doc.schemaVersion in 1..CURRENT_SCHEMA_VERSION) { "Unsupported .pcad schema version" }
         val synced = doc.withSynchronizedProjectName(doc.projectName, doc.customTitleLocked)
         val effectiveSnap = if (synced.gridSnapConfig != GridAndSnapConfig()) synced.gridSnapConfig else synced.snapConfig
         val effectiveArrangement = if (synced.qdimArrangement != DimensionArrangementPreference.AUTO_CHAIN) {
@@ -412,6 +415,16 @@ object CadPcadPersistence {
                 put("showTitleBlock", synced.sheetSetup.showTitleBlock)
             }
         )
+
+        root.put("dimensionStyle", JSONObject().apply {
+            put("standard", synced.dimensionStyle.standard.name)
+            put("baseTextHeightMm", synced.dimensionStyle.baseTextHeightMm)
+            put("baseArrowLengthMm", synced.dimensionStyle.baseArrowLengthMm)
+            put("baseArrowWidthMm", synced.dimensionStyle.baseArrowWidthMm)
+            put("extensionLineGapMm", synced.dimensionStyle.extensionLineGapMm)
+            put("extensionLineOvershootMm", synced.dimensionStyle.extensionLineOvershootMm)
+            put("baselineTrackSpacingMm", synced.dimensionStyle.baselineTrackSpacingMm)
+        })
 
         // Snap & Polar Settings
         root.put(
@@ -523,7 +536,17 @@ object CadPcadPersistence {
             throw IllegalArgumentException("Invalid .pcad document header")
         }
 
-        val schemaVersion = root.optInt("schemaVersion", 1).coerceAtLeast(1)
+        // Reject incompatible documents before decoding entities; a partial open can cause
+        // irreversible data loss when the user saves over the original project.
+        val rawVersion = if (root.map.containsKey("schemaVersion")) root.map["schemaVersion"] else 1
+        require(rawVersion.toString().toDoubleOrNull()?.let {
+            it.isFinite() && it % 1.0 == 0.0 && it in 1.0..CURRENT_SCHEMA_VERSION.toDouble()
+        } == true) { "Unsupported .pcad schema version" }
+        if (root.map.containsKey("requiredCapabilities")) {
+            val required = root.optJSONArray("requiredCapabilities")
+                ?: throw IllegalArgumentException("Invalid .pcad required capabilities")
+            require(required.length() == 0) { "Unsupported .pcad required capabilities" }
+        }
         val projectId = root.optString("projectId", "proj_active")
         val rawProjectName = root.optString("projectName", "Untitled_Drawing")
         val cleanBasename = canonicalBasename(rawProjectName)
@@ -590,6 +613,19 @@ object CadPcadPersistence {
         } else {
             rawSheet
         }
+
+        val styleObj = root.optJSONObject("dimensionStyle")
+        val dimensionStyle = if (styleObj != null) {
+            DimensionStyleConfig(
+                standard = DraftingStandard.valueOf(styleObj.optString("standard", "ISO")),
+                baseTextHeightMm = styleObj.optDouble("baseTextHeightMm", 3.5),
+                baseArrowLengthMm = styleObj.optDouble("baseArrowLengthMm", 3.0),
+                baseArrowWidthMm = styleObj.optDouble("baseArrowWidthMm", 1.0),
+                extensionLineGapMm = styleObj.optDouble("extensionLineGapMm", 1.2),
+                extensionLineOvershootMm = styleObj.optDouble("extensionLineOvershootMm", 1.8),
+                baselineTrackSpacingMm = styleObj.optDouble("baselineTrackSpacingMm", 9.0)
+            )
+        } else DimensionStyleConfig()
 
         val snapObj = root.optJSONObject("snapConfig")
         val snapConfig = if (snapObj != null) {
@@ -706,7 +742,7 @@ object CadPcadPersistence {
                     val bEntsArr = bo.optJSONArray("entities") ?: JSONArray()
                     val bEnts = buildList {
                         for (j in 0 until bEntsArr.length()) {
-                            deserializeEntity(bEntsArr.getJSONObject(j))?.let { add(it) }
+                            add(requireNotNull(deserializeEntity(bEntsArr.getJSONObject(j))) { "Unsupported block entity" })
                         }
                     }
                     val attrsObj = bo.optJSONObject("defaultAttributes")
@@ -733,7 +769,7 @@ object CadPcadPersistence {
         val entitiesArr = root.optJSONArray("entities") ?: JSONArray()
         val entities = buildList {
             for (i in 0 until entitiesArr.length()) {
-                deserializeEntity(entitiesArr.getJSONObject(i))?.let { add(it) }
+                add(requireNotNull(deserializeEntity(entitiesArr.getJSONObject(i))) { "Unsupported entity" })
             }
         }
 
@@ -759,7 +795,7 @@ object CadPcadPersistence {
         }
 
         PcadProjectDocument(
-            schemaVersion = maxOf(schemaVersion, PcadProjectDocument.CURRENT_SCHEMA_VERSION),
+            schemaVersion = PcadProjectDocument.CURRENT_SCHEMA_VERSION,
             projectId = projectId,
             projectName = cleanBasename,
             projectDescription = projectDescription,
@@ -774,6 +810,7 @@ object CadPcadPersistence {
             precision = precision,
             workspaceSpace = workspaceSpace,
             sheetSetup = sheetSetup,
+            dimensionStyle = dimensionStyle,
             activeLayerName = activeLayerName,
             layers = layers,
             blocks = blocks,
@@ -844,6 +881,25 @@ object CadPcadPersistence {
         return null
     }
 
+    @Synchronized
+    fun performCompleteQuickSave(context: Context, document: CadDocument, beforeWrite: () -> Unit = {}): File {
+        beforeWrite()
+        val dir = File(context.filesDir, QUICK_SAVE_DIR_NAME).apply { mkdirs() }
+        return File(dir, "complete_working.pcad").also { CadProjectPackage.save(it, document) }
+    }
+
+    @Synchronized
+    fun loadLatestCompleteQuickSave(context: Context): CadDocument? {
+        val file = File(context.filesDir, "$QUICK_SAVE_DIR_NAME/complete_working.pcad")
+        if (file.exists() || File("${file.path}.bak").exists()) {
+            return runCatching { CadProjectPackage.load(file) }.getOrNull()
+        }
+        return loadLatestQuickSave(context)?.let { CadDocument(it) }
+    }
+
+    fun saveExplicitToDocumentsPrecisionCad(context: Context, document: CadDocument): ExplicitPcadSaveResult =
+        saveExplicitToDocumentsPrecisionCad(context, document.drawing, document.drawing.projectName, document.scene)
+
     fun saveExplicitToDocumentsPrecisionCad(
         context: Context,
         projectName: String,
@@ -864,12 +920,16 @@ object CadPcadPersistence {
     fun saveExplicitToDocumentsPrecisionCad(
         context: Context,
         document: PcadProjectDocument,
-        requestedName: String = document.projectName
+        requestedName: String = document.projectName,
+        scene: Model3DScene? = null
     ): ExplicitPcadSaveResult {
         val cleanBase = canonicalBasename(requestedName)
         val fileName = "$cleanBase.pcad"
         val synchronizedDoc = document.withSynchronizedProjectName(cleanBase)
-        val jsonBytes = serializeToPcadJson(synchronizedDoc).toByteArray(Charsets.UTF_8)
+        fun writeDocument(file: File) {
+            if (scene == null) writeFileAtomically(file, serializeToPcadJson(synchronizedDoc).toByteArray(Charsets.UTF_8))
+            else CadProjectPackage.save(file, CadDocument(synchronizedDoc, scene))
+        }
 
         // 1. Resolve user-visible Documents/PrecisionCAD directory
         val publicDocsRoot = runCatching {
@@ -888,13 +948,13 @@ object CadPcadPersistence {
             }
             val file = retainedExplicitFiles[cleanBase]?.takeIf { it.parentFile == targetDir }
                 ?: File(targetDir, fileName)
-            writeFileAtomically(file, jsonBytes)
+            writeDocument(file)
             retainedExplicitFiles[cleanBase] = file
             file
         } catch (_: Throwable) {
             val fallbackDir = File(context.filesDir, RELATIVE_DOCUMENTS_PATH).apply { mkdirs() }
             val fallbackFile = File(fallbackDir, fileName)
-            writeFileAtomically(fallbackFile, jsonBytes)
+            writeDocument(fallbackFile)
             retainedExplicitFiles[cleanBase] = fallbackFile
             fallbackFile
         }
@@ -906,7 +966,7 @@ object CadPcadPersistence {
                 val resolver = context.contentResolver
                 if (mediaUri != null) {
                     resolver.openOutputStream(mediaUri!!, "wt")?.use { out ->
-                        out.write(jsonBytes)
+                        resolvedFile.inputStream().use { it.copyTo(out) }
                         out.flush()
                     }
                 } else {
@@ -919,7 +979,7 @@ object CadPcadPersistence {
                     val inserted = resolver.insert(collection, values)
                     if (inserted != null) {
                         resolver.openOutputStream(inserted, "wt")?.use { out ->
-                            out.write(jsonBytes)
+                            resolvedFile.inputStream().use { it.copyTo(out) }
                             out.flush()
                         }
                         mediaUri = inserted
@@ -930,7 +990,10 @@ object CadPcadPersistence {
         }
 
         // 3. Also keep private Quick Save synchronized
-        runCatching { performAutomaticQuickSave(context, synchronizedDoc) }
+        runCatching {
+            if (scene == null) performAutomaticQuickSave(context, synchronizedDoc)
+            else performCompleteQuickSave(context, CadDocument(synchronizedDoc, scene))
+        }
 
         return ExplicitPcadSaveResult(
             canonicalBasename = cleanBase,

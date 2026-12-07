@@ -68,7 +68,7 @@
 ## 5. CI Test, Lint Topology & Stall Watchdog Safeguards
 
 - **Separated Serial Gates (`.github/workflows/build-signed-apk.yml`)**:
-  - The signed-APK job sets `timeout-minutes: 60` overall and executes unit tests, Robolectric Compose UI tests, and `:app:lintRelease` as five separate serial steps (`timeout-minutes: 15` each) prior to APK assembly — never combined in a single Gradle invocation and never using `continue-on-error: true` or `abortOnError = false`.
+  - The signed-APK job sets `timeout-minutes: 60` overall and executes unit tests, Robolectric Compose UI tests, and `:app:lintRelease` as nine separate serial steps (`timeout-minutes: 15` each) prior to APK assembly — never combined in a single Gradle invocation and never using `continue-on-error: true` or `abortOnError = false`.
   - Every Gradle gate invokes `--no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace`, while `app/build.gradle.kts` enables per-test `STARTED`/`PASSED`/`FAILED`/`SKIPPED` logging (`maxParallelForks = 1`) so stalled tests identify exact class and method names immediately.
 - **Outer `ExternalScenarioOwnerRule` Lifecycle Ordering (`testsupport/ExternalScenarioOwnerRule.kt`)**:
   - Robolectric Compose UI tests (`ExternalCadImportRobolectricTest` and `PrecisionCADRobolectricTest`) bind a single JUnit `RuleChain.outerRule(scenarioOwner).around(composeRule)`.
@@ -83,6 +83,10 @@
   ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.ExternalCadImportRobolectricTest.*warm launch*' --rerun-tasks --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
   ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.PrecisionCADUnitTest' --no-daemon --console=plain --info --stacktrace
   ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.CadIncomingDocumentRouterTest' --no-daemon --console=plain --info --stacktrace
+  ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.CadNativeDocumentTest' --no-daemon --console=plain --info --stacktrace
+  ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.CadScene3DTest' --no-daemon --console=plain --info --stacktrace
+  ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.CadViewport3DTest' --no-daemon --console=plain --info --stacktrace
+  ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.CadProjectPackageTest' --no-daemon --console=plain --info --stacktrace
   ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.ExternalCadImportRobolectricTest' --no-daemon --console=plain --info --stacktrace
   ./gradlew :app:testDebugUnitTest --tests 'com.precisioncad.studio.PrecisionCADRobolectricTest' --no-daemon --console=plain --info --stacktrace
   ```

@@ -1,5 +1,12 @@
 package com.precisioncad.studio.ui
 
+import com.precisioncad.studio.cad.document.CadDocument
+import com.precisioncad.studio.cad.model3d.Model3DScene
+import com.precisioncad.studio.cad.model3d.MeshAsset
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import com.precisioncad.studio.cad.render3d.Camera3D
+import com.precisioncad.studio.cad.render3d.ScenePicking3D
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -127,7 +134,9 @@ data class DocumentSnapshot(
     val sheetSetup: SheetSetupConfig = SheetSetupConfig(),
     val dimensionStyle: DimensionStyleConfig = DimensionStyleConfig(),
     val isQuickDimensionEnabled: Boolean = false,
-    val revision: Long = 0L
+    val revision: Long = 0L,
+    val constraints: List<GeometricConstraintRecord> = emptyList(),
+    val scene3D: Model3DScene? = null
 )
 
 sealed interface PendingHomeReplacementAction {
@@ -180,6 +189,11 @@ data class CadWorkspaceUiState(
     val shouldLaunchHomeDxfPicker: Boolean = false,
     val currentProjectId: String = "untitled_drawing",
     val currentProjectName: String = "Untitled Drawing",
+    val explicitSavePath: String = "",
+    val projectDescription: String = "",
+    val projectCreatedAtEpochMs: Long = System.currentTimeMillis(),
+    val customTitleLocked: Boolean = false,
+    val constraints: List<GeometricConstraintRecord> = emptyList(),
     val workspaceSpace: WorkspaceSpace = WorkspaceSpace.MODEL_SPACE,
     val storageUnit: CadUnit = CadUnit.MM,
     val displayUnit: CadUnit = CadUnit.MM,
@@ -219,6 +233,11 @@ data class CadWorkspaceUiState(
     ),
     val layers: List<CadLayer> = CadLayer.defaultLayers(),
     val activeLayerName: String = "0",
+    val scene3D: Model3DScene? = null,
+    val show3DViewport: Boolean = false,
+    val fitted3DViewport: Boolean = false,
+    val camera3D: Camera3D = Camera3D(),
+    val selected3DNodeId: String? = null,
     val entities: List<CadEntity> = emptyList(),
     val blocks: Map<String, BlockDefinition> = emptyMap(),
     val selectedEntityIds: Set<String> = emptySet(),
@@ -244,6 +263,9 @@ data class CadWorkspaceUiState(
     val canRedo: Boolean = false,
     val isReleaseCatalogueOpen: Boolean = false
 ) {
+    val has3DContent: Boolean
+        get() = scene3D?.let { it.nodes.isNotEmpty() || it.assets.isNotEmpty() } == true
+
     val isActiveCommandSession: Boolean
         get() = commandPanelState is CommandPanelState.Running ||
             activeCommand != CadCommandId.SELECT ||
@@ -320,6 +342,8 @@ class CadWorkspaceViewModel private constructor(
     private var lastSubmittedExternalRequest: IncomingDocumentRequest? = null
     private var overviewSeq: Long = 1L
     private var nextRevisionCounter: Long = 1L
+    private var pick3DRequestId = 0L
+    private var projectLoadRequestId: Long = 0L
 
     var lastQuickSaveFile: File? = null
         private set
@@ -369,6 +393,83 @@ class CadWorkspaceViewModel private constructor(
     }
 
     fun buildCurrentPcadDocument(projectNameOverride: String? = null): PcadProjectDocument {
+        check(_uiState.value.scene3D?.let { it.nodes.isNotEmpty() || it.assets.isNotEmpty() } != true) { "Use complete document API" }
+        return buildDrawing(projectNameOverride)
+    }
+
+    fun buildCurrentDocument(projectNameOverride: String? = null): CadDocument {
+        val drawing = buildDrawing(projectNameOverride)
+        val scene = _uiState.value.scene3D
+        if (scene == null) return CadDocument(drawing)
+        return CadDocument(drawing, sceneWithLayers(scene, drawing.layers))
+    }
+
+    private fun sceneWithLayers(scene: Model3DScene, layers: List<CadLayer>): Model3DScene {
+        val renamedLayers = scene.layers.values.associate { old ->
+            old.name to (layers.firstOrNull { it.id == old.id }?.name ?: old.name)
+        }
+        return Model3DScene(scene.nodes.values.map {
+            it.copy(layerName = renamedLayers[it.layerName] ?: it.layerName)
+        }, scene.assets.values, layers)
+    }
+
+    fun show3DViewport(show: Boolean) {
+        if (show && !_uiState.value.has3DContent) return
+        _uiState.update { it.copy(show3DViewport = show) }
+        if (show && !_uiState.value.fitted3DViewport) fit3DViewport()
+    }
+
+    fun update3DViewportDimensions(width: Int, height: Int) {
+        _uiState.update { it.copy(viewportWidthPx = width.coerceAtLeast(1).toFloat(), viewportHeightPx = height.coerceAtLeast(1).toFloat()) }
+    }
+
+    fun fit3DViewport() {
+        val st = _uiState.value
+        val width = st.viewportWidthPx.toInt().coerceAtLeast(1); val height = st.viewportHeightPx.toInt().coerceAtLeast(1)
+        val rect = st.usableViewportRect
+        val left = rect.leftPx.toDouble().coerceIn(0.0, width - 1.0)
+        val top = rect.topPx.toDouble().coerceIn(0.0, height - 1.0)
+        val right = rect.rightPx.toDouble().coerceIn(left + 1, width.toDouble())
+        val bottom = rect.bottomPx.toDouble().coerceIn(top + 1, height.toDouble())
+        runCatching { st.camera3D.fitViewport(st.scene3D?.worldBounds(), width, height, left, top, right, bottom) }.getOrNull()?.let { camera ->
+            _uiState.update { it.copy(camera3D = camera, fitted3DViewport = true) }
+        }
+    }
+
+    fun set3DView(top: Boolean) {
+        _uiState.update { it.copy(camera3D = it.camera3D.copy(azimuth = if (top) -90.0 else 45.0, elevation = if (top) 90.0 else Camera3D.ISOMETRIC_ELEVATION)) }
+        fit3DViewport()
+    }
+
+    fun orbit3D(dx: Double, dy: Double) { _uiState.update { it.copy(camera3D = it.camera3D.orbit(dx, dy)) } }
+    fun navigate3D(dx: Double, dy: Double, zoom: Double, height: Int) {
+        _uiState.update { it.copy(camera3D = it.camera3D.navigate(dx, dy, zoom, height)) }
+    }
+    fun pick3D(x: Double, y: Double, width: Int, height: Int) {
+        val st = _uiState.value; val scene = st.scene3D ?: return
+        if (width <= 0 || height <= 0) return
+        val request = ++pick3DRequestId
+        viewModelScope.launch {
+            val selected = try { withContext(Dispatchers.Default) {
+                ScenePicking3D.pick(scene, st.camera3D.ray(x, y, width, height, st.camera3D.depth(scene.worldBounds())))
+            } } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+            if (request == pick3DRequestId && _uiState.value.show3DViewport && _uiState.value.scene3D === scene && _uiState.value.camera3D == st.camera3D)
+                _uiState.update { it.copy(selected3DNodeId = selected) }
+        }
+    }
+
+    internal fun restoreCompleteDocument(document: CadDocument) {
+        restoreNativeDocument(document.drawing, document.scene.takeIf { document.has3DContent })
+    }
+
+    internal fun commitScene3D(scene: Model3DScene) {
+        require(scene.layers == _uiState.value.layers.associateBy { it.name })
+        recordUndoSnapshot()
+        _uiState.update { it.copy(scene3D = scene) }
+    }
+
+    private fun buildDrawing(projectNameOverride: String? = null): PcadProjectDocument {
         val st = _uiState.value
         val effectiveName = (projectNameOverride ?: st.currentProjectName).trim().ifEmpty { "Untitled Drawing" }
         val canonicalTitle = CadPcadPersistence.canonicalBasename(effectiveName)
@@ -377,11 +478,17 @@ class CadWorkspaceViewModel private constructor(
             projectId = st.currentProjectId,
             projectName = canonicalTitle,
             savedAtEpochMs = System.currentTimeMillis(),
+            explicitSavePath = st.explicitSavePath,
+            projectDescription = st.projectDescription,
+            createdAtEpochMs = st.projectCreatedAtEpochMs,
+            customTitleLocked = st.customTitleLocked,
+            constraints = st.constraints,
+            workspaceSpace = st.workspaceSpace,
             storageUnit = st.storageUnit,
             displayUnit = st.displayUnit,
             unitChangeMode = st.unitChangeMode,
             precision = st.precision,
-            sheetSetup = st.sheetSetup.copy(titleBlockTitle = canonicalTitle),
+            sheetSetup = if (st.customTitleLocked) st.sheetSetup else st.sheetSetup.copy(titleBlockTitle = canonicalTitle),
             dimensionStyle = st.dimensionStyle,
             gridSnapConfig = st.gridSnapConfig,
             controllerConfig = st.controllerConfig,
@@ -397,15 +504,17 @@ class CadWorkspaceViewModel private constructor(
 
     fun triggerAutomaticQuickSave(immediate: Boolean = false) {
         autoQuickSaveJob?.cancel()
-        if (immediate) {
-            val doc = buildCurrentPcadDocument()
-            lastQuickSaveFile = CadPcadPersistence.performAutomaticQuickSave(getApplication(), doc)
-        } else {
-            autoQuickSaveJob = viewModelScope.launch {
-                delay(250L)
-                val doc = buildCurrentPcadDocument()
-                lastQuickSaveFile = CadPcadPersistence.performAutomaticQuickSave(getApplication(), doc)
-            }
+        autoQuickSaveJob = viewModelScope.launch {
+            if (!immediate) delay(250L)
+            val doc = buildCurrentDocument()
+            try {
+                val file = withContext(ioDispatcher) {
+                    ensureActive()
+                    CadPcadPersistence.performCompleteQuickSave(getApplication(), doc) { ensureActive() }
+                }
+                if (_uiState.value.currentProjectId == doc.drawing.projectId) lastQuickSaveFile = file
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { emitTransientNotification("QUICK SAVE FAILED • Current drawing remains open", NotificationCategory.ERROR) }
         }
     }
 
@@ -511,13 +620,9 @@ class CadWorkspaceViewModel private constructor(
     }
 
     fun requestOpenDxfPickerFromHome() {
-        val st = _uiState.value
-        val action = PendingHomeReplacementAction.OpenDxfOrPcadPicker
-        if (st.hasActiveWorkspaceSession && st.isDocumentDirty) {
-            _uiState.update { it.copy(pendingHomeReplacementAction = action) }
-        } else {
-            executeHomeReplacementAction(action)
-        }
+        // Picking a candidate does not replace the drawing. The staged importer asks once,
+        // after validation, so cancelling the picker or choosing an invalid file is harmless.
+        executeHomeReplacementAction(PendingHomeReplacementAction.OpenDxfOrPcadPicker)
     }
 
     fun requestImportDxfTextFromHome(content: String) {
@@ -601,6 +706,15 @@ class CadWorkspaceViewModel private constructor(
         CadIncomingDocumentRouter.markIntentHandled(intent)
         startExternalImportRequest(request)
         return true
+    }
+
+    fun openPickedDocument(uri: android.net.Uri) {
+        val mime = runCatching { getApplication<Application>().contentResolver.getType(uri) }.getOrNull()
+        val request = CadIncomingDocumentRouter.extractRequest(
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        ) ?: return
+        startExternalImportRequest(request)
     }
 
     fun startExternalImportRequest(request: IncomingDocumentRequest) {
@@ -789,9 +903,6 @@ class CadWorkspaceViewModel private constructor(
     }
 
     private fun commitStagedExternalDocument(staged: StagedExternalDocument) {
-        undoStack.clear()
-        redoStack.clear()
-        val nextRev = nextRevisionCounter++
         val projectId = "proj_${UUID.randomUUID().toString().take(8)}"
         val baseName = staged.projectBaseName
 
@@ -815,62 +926,23 @@ class CadWorkspaceViewModel private constructor(
                     return
                 }
                 val msg = "OPEN (.PCAD) • Imported '${staged.resolvedDisplayName}' (${doc.entities.size} entities, ${doc.displayUnit.symbol})"
+                restoreNativeDocument(doc.copy(projectId = projectId, projectName = baseName))
                 _uiState.update {
-                    it.copy(
-                        isHomeScreenVisible = false,
-                        hasActiveWorkspaceSession = true,
-                        documentRevision = nextRev,
-                        lastExplicitSaveRevision = nextRev,
-                        pendingCommandLineInput = "",
-                        pendingHomeReplacementAction = null,
-                        currentProjectId = projectId,
-                        currentProjectName = baseName,
-                        storageUnit = doc.storageUnit,
-                        displayUnit = doc.displayUnit,
-                        unitChangeMode = doc.unitChangeMode,
-                        precision = doc.precision,
-                        sheetSetup = doc.sheetSetup.copy(titleBlockTitle = baseName),
-                        dimensionStyle = doc.dimensionStyle,
-                        gridSnapConfig = doc.gridSnapConfig,
-                        controllerConfig = doc.controllerConfig,
-                        activeLayerName = doc.activeLayerName,
-                        layers = doc.layers,
-                        entities = doc.entities,
-                        blocks = doc.blocks.associateBy { b -> b.name },
-                        selectedEntityIds = emptySet(),
-                        previousSelectedEntityIds = emptySet(),
-                        referencePixelsPerModelUnit = null,
-                        effectiveGridSnapInterval = doc.gridSnapConfig.gridSnapInterval,
-                        isQuickDimensionEnabled = doc.isQuickDimensionEnabled,
-                        qdimDensity = doc.qdimDensity,
-                        qdimArrangementPreference = doc.qdimArrangementPreference,
-                        canUndo = false,
-                        canRedo = false,
-                        activeActionPrompt = promptForCommand(CadCommandId.SELECT, 0, "Single"),
-                        commandPromptBanner = msg,
-                        commandPanelState = CommandPanelState.Hidden,
-                        incomingImportState = CadIncomingImportState.Ready(
-                            requestId = staged.requestId,
-                            displayName = staged.resolvedDisplayName,
-                            format = CadExternalFormat.PCAD,
-                            entityCount = doc.entities.size,
-                            sha256Hex = staged.sha256Hex,
-                            byteCount = staged.byteCount
-                        )
-                    )
+                    it.copy(incomingImportState = CadIncomingImportState.Ready(
+                        requestId = staged.requestId,
+                        displayName = staged.resolvedDisplayName,
+                        format = CadExternalFormat.PCAD,
+                        entityCount = doc.entities.size,
+                        sha256Hex = staged.sha256Hex,
+                        byteCount = staged.byteCount
+                    ))
                 }
-                fitDrawing(notify = false)
                 lastExternalImportSha256 = staged.sha256Hex
-                val payload = currentDxfPayload()
                 val syncedDoc = doc.copy(projectId = projectId, projectName = baseName)
                 viewModelScope.launch {
                     repository.saveProjectDocument(
-                        projectId = projectId,
-                        name = baseName,
-                        description = "Imported .pcad (${staged.resolvedDisplayName} • ${doc.entities.size} entities)",
-                        payload = payload,
-                        saveToPublicDocuments = false,
-                        pcadDocument = syncedDoc
+                        document = syncedDoc,
+                        saveToPublicDocuments = false
                     )
                 }
                 emitTransientNotification(msg, NotificationCategory.SUCCESS)
@@ -893,6 +965,9 @@ class CadWorkspaceViewModel private constructor(
                     }
                     return
                 }
+                undoStack.clear()
+                redoStack.clear()
+                val nextRev = nextRevisionCounter++
                 val cleaned = AutoDimensionEngine.removeAutoDimensions(imported.entities)
                 val msg = "DXFIN • Imported '${staged.resolvedDisplayName}' (${cleaned.size} entities, ${imported.displayUnit.symbol})"
                 _uiState.update {
@@ -903,8 +978,18 @@ class CadWorkspaceViewModel private constructor(
                         lastExplicitSaveRevision = nextRev,
                         pendingCommandLineInput = "",
                         pendingHomeReplacementAction = null,
+                        scene3D = null,
+                show3DViewport = false,
+                fitted3DViewport = false,
+                selected3DNodeId = null,
                         currentProjectId = projectId,
                         currentProjectName = baseName,
+                        explicitSavePath = "",
+                        projectDescription = "",
+                        projectCreatedAtEpochMs = System.currentTimeMillis(),
+                        customTitleLocked = false,
+                        constraints = emptyList(),
+                        workspaceSpace = WorkspaceSpace.MODEL_SPACE,
                         storageUnit = imported.storageUnit,
                         displayUnit = imported.displayUnit,
                         sheetSetup = SheetSetupConfig(titleBlockTitle = baseName),
@@ -1262,6 +1347,8 @@ class CadWorkspaceViewModel private constructor(
                 sheetSetup = st.sheetSetup,
                 dimensionStyle = st.dimensionStyle,
                 isQuickDimensionEnabled = st.isQuickDimensionEnabled,
+                constraints = st.constraints,
+                scene3D = st.scene3D,
                 revision = st.documentRevision
             )
         )
@@ -1293,6 +1380,8 @@ class CadWorkspaceViewModel private constructor(
                 sheetSetup = current.sheetSetup,
                 dimensionStyle = current.dimensionStyle,
                 isQuickDimensionEnabled = current.isQuickDimensionEnabled,
+                constraints = current.constraints,
+                scene3D = current.scene3D,
                 revision = current.documentRevision
             )
         )
@@ -1310,6 +1399,9 @@ class CadWorkspaceViewModel private constructor(
                 dimensionStyle = prev.dimensionStyle,
                 isQuickDimensionEnabled = prev.isQuickDimensionEnabled,
                 documentRevision = prev.revision,
+                constraints = prev.constraints,
+                scene3D = prev.scene3D,
+                camera3D = current.camera3D.rescaled(current.storageUnit.toMillimetersFactor / prev.storageUnit.toMillimetersFactor),
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 commandPromptBanner = msg
@@ -1333,6 +1425,8 @@ class CadWorkspaceViewModel private constructor(
                 sheetSetup = current.sheetSetup,
                 dimensionStyle = current.dimensionStyle,
                 isQuickDimensionEnabled = current.isQuickDimensionEnabled,
+                constraints = current.constraints,
+                scene3D = current.scene3D,
                 revision = current.documentRevision
             )
         )
@@ -1350,6 +1444,9 @@ class CadWorkspaceViewModel private constructor(
                 dimensionStyle = next.dimensionStyle,
                 isQuickDimensionEnabled = next.isQuickDimensionEnabled,
                 documentRevision = next.revision,
+                constraints = next.constraints,
+                scene3D = next.scene3D,
+                camera3D = current.camera3D.rescaled(current.storageUnit.toMillimetersFactor / next.storageUnit.toMillimetersFactor),
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 commandPromptBanner = msg
@@ -2158,6 +2255,15 @@ class CadWorkspaceViewModel private constructor(
             val origin = Point2D(0.0, 0.0)
             val rescaledEntities = st.entities.map { it.scale(origin, scaleFactor) }
             val rescaledCursor = st.snappedCursorModelPos.scaleFrom(origin, scaleFactor)
+            val rescaledScene = st.scene3D?.let { scene ->
+                Model3DScene(scene.nodes.values.map { node -> node.copy(transform = node.transform.copy(
+                    translation = node.transform.translation * scaleFactor
+                )) }, scene.assets.values.map { mesh ->
+                    val positions = mesh.copyPositions()
+                    for (i in positions.indices) positions[i] *= scaleFactor
+                    MeshAsset(mesh.id, positions, mesh.copyIndices())
+                }, scene.layers.values)
+            }
             val msg = "UNITS (Option B Active) • Rescaled model coordinates by ${String.format(Locale.ROOT, "%.4f", scaleFactor)} to ${targetUnit.symbol}"
             _uiState.update {
                 it.copy(
@@ -2166,6 +2272,8 @@ class CadWorkspaceViewModel private constructor(
                     unitChangeMode = mode,
                     precision = newPrecision,
                     entities = rescaledEntities,
+                    scene3D = rescaledScene,
+                    camera3D = st.camera3D.rescaled(scaleFactor),
                     rawCursorModelPos = rescaledCursor,
                     snappedCursorModelPos = rescaledCursor,
                     commandPromptBanner = msg
@@ -3995,6 +4103,7 @@ class CadWorkspaceViewModel private constructor(
         _uiState.update {
             it.copy(
                 layers = it.layers + newLayer,
+                scene3D = it.scene3D?.let { scene -> sceneWithLayers(scene, it.layers + newLayer) },
                 activeLayerName = name,
                 commandPromptBanner = msg
             )
@@ -4005,7 +4114,8 @@ class CadWorkspaceViewModel private constructor(
     fun updateLayer(updated: CadLayer) {
         recordUndoSnapshot()
         _uiState.update { st ->
-            st.copy(layers = st.layers.map { if (it.id == updated.id) updated else it })
+            val layers = st.layers.map { if (it.id == updated.id) updated else it }
+            st.copy(layers = layers, scene3D = st.scene3D?.let { sceneWithLayers(it, layers) })
         }
     }
 
@@ -4315,6 +4425,7 @@ class CadWorkspaceViewModel private constructor(
 
     fun currentDxfPayload(): DxfDocumentPayload {
         val st = _uiState.value
+        check(!st.has3DContent) { "Create a projected drawing before exporting a mixed project" }
         val canonicalTitle = CadPcadPersistence.canonicalBasename(st.currentProjectName)
         return DxfDocumentPayload(
             storageUnit = st.storageUnit,
@@ -4328,6 +4439,10 @@ class CadWorkspaceViewModel private constructor(
     }
 
     fun exportAndShareDxf(context: Context) {
+        if (_uiState.value.has3DContent) {
+            emitTransientNotification("EXPORT • Create a projected drawing view before exporting this 3D project", NotificationCategory.WARNING)
+            return
+        }
         val payload = currentDxfPayload()
         val dxfString = CadDxfInterchange.exportToDxf(payload)
         val baseName = CadPcadPersistence.canonicalBasename(_uiState.value.currentProjectName)
@@ -4339,6 +4454,10 @@ class CadWorkspaceViewModel private constructor(
     }
 
     fun exportAndSharePdf(context: Context) {
+        if (_uiState.value.has3DContent) {
+            emitTransientNotification("EXPORT • Create a projected drawing view before exporting this 3D project", NotificationCategory.WARNING)
+            return
+        }
         val baseName = CadPcadPersistence.canonicalBasename(_uiState.value.currentProjectName)
         val payload = currentDxfPayload()
         val file = CadDxfInterchange.exportToPdfFile(context, "$baseName.pdf", payload)
@@ -4347,6 +4466,10 @@ class CadWorkspaceViewModel private constructor(
     }
 
     fun exportAndShareSvg(context: Context) {
+        if (_uiState.value.has3DContent) {
+            emitTransientNotification("EXPORT • Create a projected drawing view before exporting this 3D project", NotificationCategory.WARNING)
+            return
+        }
         val payload = currentDxfPayload()
         val svgString = CadDxfInterchange.exportToSvg(payload)
         val baseName = CadPcadPersistence.canonicalBasename(_uiState.value.currentProjectName)
@@ -4377,9 +4500,14 @@ class CadWorkspaceViewModel private constructor(
                 isHomeScreenVisible = false,
                 hasActiveWorkspaceSession = true,
                 pendingHomeReplacementAction = null,
+                constraints = emptyList(),
                 storageUnit = imported.storageUnit,
                 displayUnit = imported.displayUnit,
                 layers = imported.layers,
+                scene3D = null,
+                show3DViewport = false,
+                fitted3DViewport = false,
+                selected3DNodeId = null,
                 entities = cleaned,
                 blocks = imported.blocks.associateBy { b -> b.name },
                 selectedEntityIds = emptySet(),
@@ -4401,11 +4529,19 @@ class CadWorkspaceViewModel private constructor(
             emitTransientNotification("PCAD OPEN • Invalid or corrupted .pcad project file", NotificationCategory.ERROR)
             return
         }
+        restoreNativeDocument(doc)
+    }
+
+    private fun restoreNativeDocument(doc: PcadProjectDocument, scene: Model3DScene? = null) {
+        autoQuickSaveJob?.cancel()
+        coordinatePreviewSnapshot = null
+        projectLoadRequestId++
         undoStack.clear()
         redoStack.clear()
         val nextRev = nextRevisionCounter++
         val baseName = CadPcadPersistence.canonicalBasename(doc.projectName)
-        val msg = "OPEN (.PCAD) • Restored '$baseName.pcad' (${doc.entities.size} entities, ${doc.displayUnit.symbol})"
+        val msg = "OPEN (.PCAD) • Restored '$baseName.pcad' (${doc.entities.size} entities, ${doc.displayUnit.symbol})" +
+            if (scene != null) " • 3D scene retained; use Preview 3D to inspect" else ""
         _uiState.update {
             it.copy(
                 isHomeScreenVisible = false,
@@ -4414,13 +4550,24 @@ class CadWorkspaceViewModel private constructor(
                 lastExplicitSaveRevision = nextRev,
                 pendingCommandLineInput = "",
                 pendingHomeReplacementAction = null,
+                scene3D = scene,
+                show3DViewport = false,
+                fitted3DViewport = false,
+                camera3D = Camera3D(),
+                selected3DNodeId = null,
                 currentProjectId = doc.projectId,
                 currentProjectName = baseName,
+                explicitSavePath = doc.explicitSavePath,
+                projectDescription = doc.projectDescription,
+                projectCreatedAtEpochMs = doc.createdAtEpochMs,
+                customTitleLocked = doc.customTitleLocked,
+                constraints = doc.constraints,
+                workspaceSpace = doc.workspaceSpace,
                 storageUnit = doc.storageUnit,
                 displayUnit = doc.displayUnit,
                 unitChangeMode = doc.unitChangeMode,
                 precision = doc.precision,
-                sheetSetup = doc.sheetSetup.copy(titleBlockTitle = baseName),
+                sheetSetup = doc.sheetSetup,
                 dimensionStyle = doc.dimensionStyle,
                 gridSnapConfig = doc.gridSnapConfig,
                 controllerConfig = doc.controllerConfig,
@@ -4429,6 +4576,15 @@ class CadWorkspaceViewModel private constructor(
                 entities = doc.entities,
                 blocks = doc.blocks.associateBy { b -> b.name },
                 selectedEntityIds = emptySet(),
+                previousSelectedEntityIds = emptySet(),
+                isolatedEntityIds = null,
+                activeCommand = CadCommandId.SELECT,
+                commandStepPoints = emptyList(),
+                rawCursorModelPos = Point2D(0.0, 0.0),
+                snappedCursorModelPos = Point2D(0.0, 0.0),
+                activeSnapCandidate = null,
+                polarPreview = null,
+                selectionBoxDrag = null,
                 referencePixelsPerModelUnit = null,
                 effectiveGridSnapInterval = doc.gridSnapConfig.gridSnapInterval,
                 isQuickDimensionEnabled = doc.isQuickDimensionEnabled,
@@ -4458,11 +4614,13 @@ class CadWorkspaceViewModel private constructor(
         } else {
             st.currentProjectId
         }
-        val updatedSheet = st.sheetSetup.copy(titleBlockTitle = baseName)
-        val pcadDoc = buildCurrentPcadDocument(projectNameOverride = baseName).copy(projectId = saveId)
-        val payload = currentDxfPayload()
+        val updatedSheet = if (st.customTitleLocked) st.sheetSetup else st.sheetSetup.copy(titleBlockTitle = baseName)
+        autoQuickSaveJob?.cancel()
+        val captured = buildCurrentDocument(baseName)
+        val pcadDoc = captured.drawing.copy(projectId = saveId)
+        val complete = CadDocument(pcadDoc, captured.scene)
         val explicitResult = runCatching {
-            CadPcadPersistence.saveExplicitToDocumentsPrecisionCad(getApplication(), pcadDoc)
+            CadPcadPersistence.saveExplicitToDocumentsPrecisionCad(getApplication(), complete)
         }.getOrNull()
         if (explicitResult == null || !explicitResult.localFile.exists()) {
             val errMsg = "SAVE FAILED • Could not write '$baseName.pcad'"
@@ -4470,7 +4628,7 @@ class CadWorkspaceViewModel private constructor(
             return false
         }
         lastExplicitSavedPcadFile = explicitResult.localFile
-        lastQuickSaveFile = CadPcadPersistence.performAutomaticQuickSave(getApplication(), pcadDoc)
+        lastQuickSaveFile = runCatching { CadPcadPersistence.performCompleteQuickSave(getApplication(), complete) }.getOrNull()
         val savedRev = _uiState.value.documentRevision
         val msg = "SAVE • Saved '$baseName.pcad' to Documents/PrecisionCAD/$baseName.pcad"
         _uiState.update {
@@ -4478,18 +4636,16 @@ class CadWorkspaceViewModel private constructor(
                 hasActiveWorkspaceSession = true,
                 lastExplicitSaveRevision = savedRev,
                 currentProjectId = saveId,
+                explicitSavePath = explicitResult.document.explicitSavePath,
                 currentProjectName = baseName,
                 sheetSetup = updatedSheet,
                 commandPromptBanner = msg
             )
         }
         viewModelScope.launch {
-            repository.saveProjectDocument(
-                projectId = saveId,
-                name = baseName,
-                description = "PrecisionCAD Project ($baseName.pcad • ${st.entities.size} entities, ${st.displayUnit.symbol})",
-                payload = payload,
-                pcadDocument = pcadDoc
+            repository.saveCompleteDocument(
+                document = complete,
+                saveToPublicDocuments = false
             )
             emitTransientNotification(msg, NotificationCategory.SUCCESS)
         }
@@ -4497,58 +4653,30 @@ class CadWorkspaceViewModel private constructor(
     }
 
     fun loadProject(projectId: String) {
-        val resetRev = nextRevisionCounter++
-        _uiState.update {
-            it.copy(
-                isHomeScreenVisible = false,
-                hasActiveWorkspaceSession = true,
-                documentRevision = resetRev,
-                lastExplicitSaveRevision = resetRev,
-                pendingCommandLineInput = "",
-                pendingHomeReplacementAction = null
-            )
-        }
+        // Do not replace the active session until a complete native document is available.
+        val revision = _uiState.value.documentRevision
+        val activeProjectId = _uiState.value.currentProjectId
+        val requestId = ++projectLoadRequestId
         viewModelScope.launch {
-            val loaded = repository.loadProjectDocument(projectId) ?: return@launch
-            val meta = savedProjects.value.firstOrNull { it.projectId == projectId }
-            undoStack.clear()
-            redoStack.clear()
-            val loadedRev = nextRevisionCounter++
-            val entitiesWithoutAutoDim = AutoDimensionEngine.removeAutoDimensions(loaded.entities)
-            val msg = "OPEN • Loaded '${meta?.name ?: projectId}' (${entitiesWithoutAutoDim.size} entities • Quick Dimension OFF)"
-            _uiState.update {
-                it.copy(
-                    isHomeScreenVisible = false,
-                    hasActiveWorkspaceSession = true,
-                    documentRevision = loadedRev,
-                    lastExplicitSaveRevision = loadedRev,
-                    pendingCommandLineInput = "",
-                    pendingHomeReplacementAction = null,
-                    currentProjectId = projectId,
-                    currentProjectName = meta?.name ?: projectId,
-                    storageUnit = loaded.storageUnit,
-                    displayUnit = loaded.displayUnit,
-                    layers = loaded.layers,
-                    entities = entitiesWithoutAutoDim,
-                    blocks = loaded.blocks.associateBy { b -> b.name },
-                    selectedEntityIds = emptySet(),
-                    previousSelectedEntityIds = emptySet(),
-                    referencePixelsPerModelUnit = null,
-                    effectiveGridSnapInterval = it.gridSnapConfig.gridSnapInterval,
-                    isQuickDimensionEnabled = false,
-                    canUndo = false,
-                    canRedo = false,
-                    activeActionPrompt = promptForCommand(CadCommandId.SELECT, 0, "Single"),
-                    commandPromptBanner = msg,
-                    commandPanelState = CommandPanelState.Hidden
-                )
+            val loaded = try {
+                repository.loadCompleteDocument(projectId)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
             }
-            fitDrawing(notify = false)
-            emitTransientNotification(msg, NotificationCategory.SUCCESS)
+            if (requestId != projectLoadRequestId || _uiState.value.documentRevision != revision ||
+                _uiState.value.currentProjectId != activeProjectId) return@launch
+            if (loaded == null) {
+                emitTransientNotification("OPEN FAILED • Project is missing, corrupted, or requires a newer app", NotificationCategory.ERROR)
+                return@launch
+            }
+            restoreCompleteDocument(loaded)
         }
     }
 
     fun createNewBlankProject(name: String, unit: CadUnit) {
+        autoQuickSaveJob?.cancel()
         undoStack.clear()
         redoStack.clear()
         val newId = "proj_${UUID.randomUUID().toString().take(8)}"
@@ -4563,8 +4691,18 @@ class CadWorkspaceViewModel private constructor(
                 lastExplicitSaveRevision = freshRev,
                 pendingCommandLineInput = "",
                 pendingHomeReplacementAction = null,
+                scene3D = null,
+                show3DViewport = false,
+                fitted3DViewport = false,
+                selected3DNodeId = null,
                 currentProjectId = newId,
+                explicitSavePath = "",
                 currentProjectName = name,
+                projectDescription = "",
+                projectCreatedAtEpochMs = System.currentTimeMillis(),
+                customTitleLocked = false,
+                constraints = emptyList(),
+                workspaceSpace = WorkspaceSpace.MODEL_SPACE,
                 storageUnit = unit,
                 displayUnit = unit,
                 layers = CadLayer.defaultLayers(),

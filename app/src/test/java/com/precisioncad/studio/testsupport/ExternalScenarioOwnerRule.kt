@@ -1,5 +1,6 @@
 package com.precisioncad.studio.testsupport
 
+import com.precisioncad.studio.ui.components.Cad3DViewportRuntime
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -78,6 +79,7 @@ class ExternalScenarioOwnerRule(
             override fun evaluate() {
                 val testName = "${description.className}#${description.methodName}"
                 val startNs = System.nanoTime()
+                val previousSurfaceFactory = Cad3DViewportRuntime.surfaceFactoryOverrideForTesting
                 val prevFetcher = CadGitHubUpdateRepository.defaultFetcherOverrideForTesting
                 val prevTimerEnabled = CadDeckIdleTimerState.timerDriverEnabledForTesting
                 var initializedContext: Context? = null
@@ -104,6 +106,7 @@ class ExternalScenarioOwnerRule(
                             onReleaseFeedRequested?.invoke()
                             Result.success(null)
                         }
+                    Cad3DViewportRuntime.surfaceFactoryOverrideForTesting = { android.view.View(it) }
                     CadDeckIdleTimerState.timerDriverEnabledForTesting = false
 
                     currentPhase = "BODY"
@@ -127,6 +130,7 @@ class ExternalScenarioOwnerRule(
                             "test=$testName thread=${Thread.currentThread().name}"
                     )
 
+                    Cad3DViewportRuntime.surfaceFactoryOverrideForTesting = previousSurfaceFactory
                     val snapshot = scenarios.toList().asReversed()
                     scenarios.clear()
                     for ((idx, scenario) in snapshot.withIndex()) {

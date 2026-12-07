@@ -1,5 +1,7 @@
 package com.precisioncad.studio.cad.data
 
+import com.precisioncad.studio.cad.document.CadDocument
+import com.precisioncad.studio.cad.io.CadProjectPackage
 import android.content.Context
 import androidx.core.content.edit
 import androidx.room.Dao
@@ -13,6 +15,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.precisioncad.studio.cad.dimension.AutoDimensionEngine
 import com.precisioncad.studio.cad.dimension.QDimDensityPolicy
+import com.precisioncad.studio.cad.io.CadPcadPersistence
+import com.precisioncad.studio.cad.io.PcadProjectDocument
 import com.precisioncad.studio.cad.io.CadDxfInterchange
 import com.precisioncad.studio.cad.io.DxfDocumentPayload
 import com.precisioncad.studio.cad.kernel.CadGeometryKernel
@@ -26,6 +30,8 @@ import com.precisioncad.studio.cad.model.Point2D
 import com.precisioncad.studio.cad.model.PrecisionFormatConfig
 import com.precisioncad.studio.cad.model.SheetPreset
 import com.precisioncad.studio.cad.model.SheetSetupConfig
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -88,6 +94,11 @@ class CadProjectRepository(
 ) {
     val projectsFlow: Flow<List<CadProjectMetadataEntity>> = dao.observeAllProjects()
 
+    // AtomicFile requires callers to coordinate readers and writers, including across sessions.
+    private companion object {
+        val documentMutex = Mutex()
+    }
+
     private val projectsDir: File
         get() = File(context.filesDir, "projects").apply { mkdirs() }
 
@@ -126,108 +137,105 @@ class CadProjectRepository(
         prefs.edit { putBoolean("v16_legacy_templates_cleaned", true) }
     }
 
+    // Compatibility adapter for legacy DXF callers. Native callers use the complete document API.
     suspend fun saveProjectDocument(
         projectId: String,
         name: String,
         description: String,
         payload: DxfDocumentPayload,
         saveToPublicDocuments: Boolean = true,
-        pcadDocument: com.precisioncad.studio.cad.io.PcadProjectDocument? = null
-    ) = withContext(Dispatchers.IO) {
-        val cleanName = com.precisioncad.studio.cad.io.CadPcadPersistence.canonicalBasename(name)
-        val syncedSheet = payload.sheetSetup.copy(titleBlockTitle = cleanName)
-        val syncedPayload = payload.copy(sheetSetup = syncedSheet)
+        pcadDocument: PcadProjectDocument? = null
+    ) = saveProjectDocument(
+        document = (pcadDocument ?: documentFromDxf(payload, projectId, name, description))
+            .copy(projectId = projectId).withSynchronizedProjectName(name),
+        saveToPublicDocuments = saveToPublicDocuments
+    )
 
-        val pcadDoc = pcadDocument?.withSynchronizedProjectName(cleanName)
-            ?: com.precisioncad.studio.cad.io.PcadProjectDocument(
-                projectId = projectId,
-                projectName = cleanName,
-                projectDescription = description,
-                storageUnit = syncedPayload.storageUnit,
-                displayUnit = syncedPayload.displayUnit,
-                precision = syncedPayload.precision,
-                sheetSetup = syncedSheet,
-                layers = syncedPayload.layers,
-                blocks = syncedPayload.blocks,
-                entities = syncedPayload.entities
-            )
-        val pcadJson = com.precisioncad.studio.cad.io.CadPcadPersistence.serializeToPcadJson(pcadDoc)
-        val pcadFile = File(projectsDir, "$projectId.pcad")
-        pcadFile.writeText(pcadJson, Charsets.UTF_8)
-
-        // Also keep DXF interchange cache for backwards compatibility
-        val dxfContent = CadDxfInterchange.exportToDxf(syncedPayload)
-        val docFile = File(projectsDir, "$projectId.dxf")
-        docFile.writeText(dxfContent, Charsets.UTF_8)
-
-        if (saveToPublicDocuments) {
-            runCatching {
-                com.precisioncad.studio.cad.io.CadPcadPersistence.saveExplicitToDocumentsPrecisionCad(
-                    context = context,
-                    document = pcadDoc,
-                    requestedName = cleanName
-                )
-            }
+    suspend fun saveProjectDocument(document: PcadProjectDocument, saveToPublicDocuments: Boolean = true) = withContext(Dispatchers.IO) {
+        documentMutex.withLock {
+            require(readNativeDocument(document.projectId)?.has3DContent != true) { "Use complete document API for mixed projects" }
+            writeNativeDocument(CadDocument(document), saveToPublicDocuments)
         }
-
-        val dimCount = syncedPayload.entities.count { it is CadEntity.DimensionEntity }
-        val meta = CadProjectMetadataEntity(
-            projectId = projectId,
-            name = cleanName,
-            description = description,
-            workingUnitSymbol = syncedPayload.displayUnit.symbol,
-            sheetPresetName = syncedPayload.sheetSetup.preset.name,
-            entityCount = syncedPayload.entities.size,
-            dimensionCount = dimCount,
-            schemaVersion = com.precisioncad.studio.cad.io.PcadProjectDocument.CURRENT_SCHEMA_VERSION,
-            updatedAtEpochMs = System.currentTimeMillis()
-        )
-        dao.upsertProject(meta)
     }
+
+    suspend fun saveCompleteDocument(document: CadDocument, saveToPublicDocuments: Boolean = true) = withContext(Dispatchers.IO) {
+        documentMutex.withLock { writeNativeDocument(document, saveToPublicDocuments) }
+    }
+
+    private suspend fun writeNativeDocument(document: CadDocument, saveToPublicDocuments: Boolean) {
+        val doc = document.drawing.withSynchronizedProjectName(document.drawing.projectName)
+        val complete = CadDocument(doc, document.scene)
+        val pcadFile = File(projectsDir, "${doc.projectId}.pcad")
+        CadProjectPackage.save(pcadFile, complete)
+        val dxfFile = File(projectsDir, "${doc.projectId}.dxf")
+        if (complete.has3DContent) dxfFile.delete()
+        else dxfFile.writeText(CadDxfInterchange.exportToDxf(doc.toDxfPayload()), Charsets.UTF_8)
+        if (saveToPublicDocuments) CadPcadPersistence.saveExplicitToDocumentsPrecisionCad(context, complete)
+        dao.upsertProject(CadProjectMetadataEntity(
+            projectId = doc.projectId, name = doc.canonicalBasename, description = doc.projectDescription,
+            workingUnitSymbol = doc.displayUnit.symbol, sheetPresetName = doc.sheetSetup.preset.name,
+            entityCount = doc.entities.size + complete.scene.nodes.values.count { it.meshAssetId != null },
+            dimensionCount = doc.entities.count { it is CadEntity.DimensionEntity },
+            schemaVersion = if (complete.has3DContent) 3 else doc.schemaVersion,
+            updatedAtEpochMs = System.currentTimeMillis()
+        ))
+    }
+
+    private fun documentFromDxf(
+        payload: DxfDocumentPayload,
+        projectId: String,
+        name: String,
+        description: String = ""
+    ) = PcadProjectDocument(
+        projectId = projectId,
+        projectName = name,
+        projectDescription = description,
+        storageUnit = payload.storageUnit,
+        displayUnit = payload.displayUnit,
+        precision = payload.precision,
+        sheetSetup = payload.sheetSetup,
+        layers = payload.layers,
+        blocks = payload.blocks,
+        entities = payload.entities
+    )
 
     suspend fun renameProject(projectId: String, newName: String) = withContext(Dispatchers.IO) {
-        val cleanName = com.precisioncad.studio.cad.io.CadPcadPersistence.canonicalBasename(newName)
-        if (cleanName.isEmpty()) return@withContext
-        val existing = dao.getAllProjectsOnce().firstOrNull { it.projectId == projectId } ?: return@withContext
-        dao.upsertProject(
-            existing.copy(
-                name = cleanName,
-                updatedAtEpochMs = System.currentTimeMillis()
-            )
-        )
-        val pcadFile = File(projectsDir, "$projectId.pcad")
-        if (pcadFile.exists()) {
-            runCatching {
-                val doc = com.precisioncad.studio.cad.io.CadPcadPersistence.deserializeFromPcadJson(pcadFile.readText(Charsets.UTF_8))
-                    ?: return@runCatching
-                val updated = doc.withSynchronizedProjectName(cleanName)
-                pcadFile.writeText(com.precisioncad.studio.cad.io.CadPcadPersistence.serializeToPcadJson(updated), Charsets.UTF_8)
-                com.precisioncad.studio.cad.io.CadPcadPersistence.saveExplicitToDocumentsPrecisionCad(context, updated, cleanName)
-            }
+        documentMutex.withLock {
+            val document = readNativeDocument(projectId) ?: return@withLock
+            writeNativeDocument(CadDocument(document.drawing.withSynchronizedProjectName(newName), document.scene), saveToPublicDocuments = true)
         }
     }
 
-    suspend fun loadProjectDocument(projectId: String): DxfDocumentPayload? = withContext(Dispatchers.IO) {
+    suspend fun loadProjectDocument(projectId: String): PcadProjectDocument? = withContext(Dispatchers.IO) {
+        documentMutex.withLock { readNativeDocument(projectId)?.takeUnless { it.has3DContent }?.drawing }
+    }
+
+    suspend fun loadCompleteDocument(projectId: String): CadDocument? = withContext(Dispatchers.IO) {
+        documentMutex.withLock { readNativeDocument(projectId) }
+    }
+
+    private suspend fun readNativeDocument(projectId: String): CadDocument? {
         val pcadFile = File(projectsDir, "$projectId.pcad")
-        if (pcadFile.exists()) {
-            runCatching {
-                val doc = com.precisioncad.studio.cad.io.CadPcadPersistence
-                    .deserializeFromPcadJson(pcadFile.readText(Charsets.UTF_8))
-                if (doc != null) {
-                    return@withContext doc.toDxfPayload()
-                }
-            }
+        val atomicFile = android.util.AtomicFile(pcadFile)
+        if (pcadFile.exists() || File("${pcadFile.path}.bak").exists()) {
+            // An invalid/unsupported native file must not fall back to a lossy DXF cache.
+            return runCatching {
+                CadProjectPackage.load(pcadFile)
+            }.getOrNull()
         }
         val docFile = File(projectsDir, "$projectId.dxf")
-        if (!docFile.exists()) return@withContext null
-        val content = docFile.readText(Charsets.UTF_8)
-        CadDxfInterchange.importFromDxf(content)
+        if (!docFile.exists()) return null
+        val meta = dao.getAllProjectsOnce().firstOrNull { it.projectId == projectId }
+        val payload = CadDxfInterchange.importFromDxf(docFile.readText(Charsets.UTF_8))
+        return CadDocument(documentFromDxf(payload, projectId, meta?.name ?: projectId, meta?.description.orEmpty()))
     }
 
     suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
-        File(projectsDir, "$projectId.pcad").delete()
-        File(projectsDir, "$projectId.dxf").delete()
-        dao.deleteProjectById(projectId)
+        documentMutex.withLock {
+            android.util.AtomicFile(File(projectsDir, "$projectId.pcad")).delete()
+            File(projectsDir, "$projectId.dxf").delete()
+            dao.deleteProjectById(projectId)
+        }
     }
 }
 

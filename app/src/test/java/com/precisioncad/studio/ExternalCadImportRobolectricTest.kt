@@ -1,5 +1,7 @@
 package com.precisioncad.studio
 
+import com.precisioncad.studio.cad.document.CadDocument
+import com.precisioncad.studio.cad.model3d.*
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -163,6 +165,127 @@ class ExternalCadImportRobolectricTest {
             }
             matched
         }
+    }
+
+    @Test
+    fun `picked native project retains settings through catalogue reopen and failed opens preserve session`() {
+        val source = PcadProjectDocument(
+            projectId = "picker_source",
+            projectName = "PickerNative",
+            projectDescription = "Keep native settings",
+            customTitleLocked = true,
+            workspaceSpace = com.precisioncad.studio.cad.model.WorkspaceSpace.PAPER_SPACE,
+            sheetSetup = com.precisioncad.studio.cad.model.SheetSetupConfig(titleBlockTitle = "Locked title"),
+            dimensionStyle = com.precisioncad.studio.cad.dimension.DimensionStyleConfig(baseTextHeightMm = 6.0),
+            gridSnapConfig = com.precisioncad.studio.cad.model.GridAndSnapConfig(gridSnapInterval = 0.25),
+            entities = listOf(CadEntity.LineEntity(
+                id = "picked_line", start = Point2D(0.0, 0.0), end = Point2D(75.0, 0.0)
+            ))
+        )
+        val bytes = CadPcadPersistence.serializeToPcadJson(source).toByteArray()
+        val (_, uri, _) = createSharedFileIntent("picked.pcad", bytes, "application/octet-stream")
+        val scenario = scenarioOwner.launch(MainActivity::class.java)
+        scenario.onActivity { extractViewModel(it).openPickedDocument(uri) }
+        waitForScenarioViewModelCondition(scenario) { it.uiState.value.incomingImportState is CadIncomingImportState.Ready }
+        var importedId = ""
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            importedId = vm.uiState.value.currentProjectId
+            assertEquals(source.dimensionStyle, vm.buildCurrentPcadDocument().dimensionStyle)
+        }
+        waitForBoundedCondition { File(context.filesDir, "projects/$importedId.pcad").exists() }
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            vm.createNewBlankProject("Temporary", CadUnit.MM)
+            vm.loadProject(importedId)
+        }
+        waitForScenarioViewModelCondition(scenario) { it.uiState.value.currentProjectId == importedId }
+        scenario.onActivity {
+            val restored = extractViewModel(it).buildCurrentPcadDocument()
+            assertEquals(source.projectDescription, restored.projectDescription)
+            assertEquals(source.dimensionStyle, restored.dimensionStyle)
+            assertEquals(source.gridSnapConfig, restored.gridSnapConfig)
+            assertEquals(source.workspaceSpace, restored.workspaceSpace)
+            assertEquals("Locked title", restored.sheetSetup.titleBlockTitle)
+        }
+        val futureBytes = bytes.toString(Charsets.UTF_8)
+            .replace("\"schemaVersion\": 2", "\"schemaVersion\": 999").toByteArray()
+        val (_, futureUri, _) = createSharedFileIntent("future.pcad", futureBytes, "application/octet-stream")
+        scenario.onActivity { extractViewModel(it).openPickedDocument(futureUri) }
+        waitForScenarioViewModelCondition(scenario) { it.uiState.value.incomingImportState is CadIncomingImportState.Failed }
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            assertEquals(importedId, vm.uiState.value.currentProjectId)
+            assertEquals(source.entities, vm.uiState.value.entities)
+        }
+    }
+
+    @Test
+    fun `mixed project survives actual workspace catalogue reopen and asynchronous home checkpoint`() {
+        val scenario = scenarioOwner.launch(MainActivity::class.java)
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            val drawing = vm.buildCurrentDocument().drawing.copy(projectId = "complete_ui", projectName = "Mixed_Catalogue")
+            val mesh = MeshAsset("mesh", doubleArrayOf(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), intArrayOf(0, 1, 2))
+            vm.restoreCompleteDocument(CadDocument(drawing, Model3DScene(listOf(SceneNode3D("body", meshAssetId = mesh.id)), listOf(mesh), drawing.layers)))
+            assertTrue(vm.saveCurrentProject("Mixed_Catalogue"))
+        }
+        waitForBoundedCondition { File(context.filesDir, "projects/complete_ui.pcad").exists() }
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            vm.createNewBlankProject("Temporary", CadUnit.MM)
+            vm.loadProject("complete_ui")
+        }
+        waitForScenarioViewModelCondition(scenario) { it.uiState.value.currentProjectId == "complete_ui" }
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            assertTrue(vm.uiState.value.has3DContent)
+            assertEquals(1, vm.buildCurrentDocument().scene.assets.size)
+        }
+        var revisionBefore = 0L
+        var planarCamera: com.precisioncad.studio.cad.kernel.ViewportTransform? = null
+        scenario.onActivity {
+            revisionBefore = extractViewModel(it).uiState.value.documentRevision
+            planarCamera = extractViewModel(it).uiState.value.viewport
+        }
+        composeRule.onNodeWithTag("toggle_3d_preview").performClick()
+        waitForTagDisplayed("cad_3d_viewport")
+        composeRule.onNodeWithTag("top_3d_preview").performClick()
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            assertEquals(90.0, vm.uiState.value.camera3D.elevation, 0.0)
+            assertEquals(revisionBefore, vm.uiState.value.documentRevision)
+            assertFalse(vm.uiState.value.isDocumentDirty)
+        }
+        scenario.recreate()
+        waitForTagDisplayed("cad_3d_viewport")
+        var previewCamera: com.precisioncad.studio.cad.render3d.Camera3D? = null
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            vm.orbit3D(20.0, 10.0)
+            vm.navigate3D(10.0, -8.0, 1.1, 600)
+            previewCamera = vm.uiState.value.camera3D
+        }
+        composeRule.onNodeWithTag("toggle_3d_preview").performClick()
+        waitForTagDisplayed("cad_technical_viewport")
+        composeRule.onNodeWithTag("toggle_3d_preview").performClick()
+        waitForTagDisplayed("cad_3d_viewport")
+        scenario.onActivity { assertEquals(previewCamera, extractViewModel(it).uiState.value.camera3D) }
+        composeRule.onNodeWithTag("toggle_3d_preview").performClick()
+        waitForTagDisplayed("cad_technical_viewport")
+        scenario.onActivity {
+            val vm = extractViewModel(it)
+            assertEquals(planarCamera, vm.uiState.value.viewport)
+            vm.commitScene3D(vm.buildCurrentDocument().scene.withTransform("body", Transform3D(Vector3D(3.0, 0.0, 0.0))))
+            vm.openHomeScreen()
+            assertTrue(vm.uiState.value.isDocumentDirty)
+        }
+        waitForBoundedCondition {
+            val recovered = CadPcadPersistence.loadLatestCompleteQuickSave(context)
+            recovered?.drawing?.projectId == "complete_ui" &&
+                recovered.scene.worldTransform("body").translation.x == 3.0
+        }
+        scenario.onActivity { assertTrue(extractViewModel(it).uiState.value.isDocumentDirty) }
     }
 
     @Test

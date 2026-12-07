@@ -95,6 +95,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -161,6 +162,7 @@ import com.precisioncad.studio.cad.update.CadUpdateUiState
 import java.util.Locale
 import com.precisioncad.studio.ui.components.CadDeckIdleTimerState
 import com.precisioncad.studio.ui.components.CadReleaseCatalogueDialog
+import com.precisioncad.studio.ui.components.Cad3DViewport
 import com.precisioncad.studio.ui.components.CadViewportCanvas
 import com.precisioncad.studio.ui.components.CardPeekDirection
 import com.precisioncad.studio.ui.components.CommandCompatibilityMatrixDialog
@@ -268,20 +270,7 @@ fun CadWorkspaceScreen(
     val dxfFilePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()?.let { content ->
-                val trimmed = content.trim()
-                if (trimmed.isNotEmpty()) {
-                    if (trimmed.startsWith("{") && trimmed.contains("\"schemaVersion\"")) {
-                        viewModel.importPcadJsonString(trimmed)
-                    } else {
-                        viewModel.importDxfString(content)
-                    }
-                }
-            }
-        }
+        if (uri != null) viewModel.openPickedDocument(uri)
     }
 
     LaunchedEffect(uiState.shouldLaunchHomeDxfPicker) {
@@ -422,6 +411,11 @@ fun CadWorkspaceScreen(
                     }
             ) {
                 // 1. Stable Full-Screen 2D Technical CAD Viewport Canvas
+                if (uiState.show3DViewport && uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
+                    Cad3DViewport(requireNotNull(uiState.scene3D), uiState.camera3D, uiState.selected3DNodeId,
+                        viewModel::orbit3D, viewModel::navigate3D, viewModel::pick3D,
+                        { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }, viewModel::update3DViewportDimensions)
+                } else {
                 CadViewportCanvas(
                     workspaceSpace = uiState.workspaceSpace,
                     sheetSetup = uiState.sheetSetup,
@@ -448,6 +442,17 @@ fun CadWorkspaceScreen(
                     onGestureStateChanged = viewModel::onViewportGestureStateChanged,
                     onRevealToolDrawer = { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }
                 )
+                }
+                if (uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
+                    Row(Modifier.align(Alignment.TopEnd).zIndex(4f).padding(top = 140.dp, end = 12.dp)) {
+                        TextButton(onClick = { viewModel.show3DViewport(!uiState.show3DViewport) }, modifier = Modifier.testTag("toggle_3d_preview")) { Text(if (uiState.show3DViewport) "2D" else "Preview 3D") }
+                        if (uiState.show3DViewport) {
+                            TextButton(onClick = viewModel::fit3DViewport, modifier = Modifier.testTag("fit_3d_preview")) { Text("Fit") }
+                            TextButton(onClick = { viewModel.set3DView(false) }) { Text("Iso") }
+                            TextButton(onClick = { viewModel.set3DView(true) }, modifier = Modifier.testTag("top_3d_preview")) { Text("Top") }
+                        }
+                    }
+                }
 
                 // 2. Top Overlay Stack: Engineering Header Bar + Transient Notification + Floating Status HUD
                 Column(
@@ -719,6 +724,11 @@ fun CadWorkspaceScreen(
                                 )
                             }
                     ) {
+                        if (uiState.show3DViewport && uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
+                            Cad3DViewport(requireNotNull(uiState.scene3D), uiState.camera3D, uiState.selected3DNodeId,
+                                viewModel::orbit3D, viewModel::navigate3D, viewModel::pick3D,
+                                { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }, viewModel::update3DViewportDimensions)
+                        } else {
                         CadViewportCanvas(
                             workspaceSpace = uiState.workspaceSpace,
                             sheetSetup = uiState.sheetSetup,
@@ -745,6 +755,17 @@ fun CadWorkspaceScreen(
                             onGestureStateChanged = viewModel::onViewportGestureStateChanged,
                             onRevealToolDrawer = { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }
                         )
+                        }
+                        if (uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
+                            Row(Modifier.align(Alignment.TopEnd).zIndex(4f).padding(top = 44.dp, end = 12.dp)) {
+                                TextButton(onClick = { viewModel.show3DViewport(!uiState.show3DViewport) }, modifier = Modifier.testTag("toggle_3d_preview")) { Text(if (uiState.show3DViewport) "2D" else "Preview 3D") }
+                                if (uiState.show3DViewport) {
+                                    TextButton(onClick = viewModel::fit3DViewport, modifier = Modifier.testTag("fit_3d_preview")) { Text("Fit") }
+                                    TextButton(onClick = { viewModel.set3DView(false) }) { Text("Iso") }
+                                    TextButton(onClick = { viewModel.set3DView(true) }, modifier = Modifier.testTag("top_3d_preview")) { Text("Top") }
+                                }
+                            }
+                        }
 
                         ViewportFloatingStatusHud(
                             uiState = uiState,
@@ -1149,8 +1170,9 @@ fun CadWorkspaceScreen(
     }
 
     if (showProjectHubDialog) {
-        val dxfPreview = remember(showProjectHubDialog, uiState.entities.size) {
-            CadDxfInterchange.exportToDxf(viewModel.currentDxfPayload())
+        val dxfPreview = remember(showProjectHubDialog, uiState.documentRevision) {
+            if (uiState.has3DContent) "Create a projected drawing view before exporting this 3D project."
+            else CadDxfInterchange.exportToDxf(viewModel.currentDxfPayload())
         }
         DxfAndProjectHubDialog(
             projects = savedProjects,

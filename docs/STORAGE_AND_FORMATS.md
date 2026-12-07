@@ -45,3 +45,17 @@ PrecisionCAD Studio (`.MainActivity`, `launchMode="singleTop"`) accepts external
 - Streams bytes via `ContentResolver.openInputStream` into `<context.filesDir>/incoming_imports/` while checking `OpenableColumns`, enforcing a `25 MiB` import cap and `4 MiB` free-space margin (`StatFs`), sanitizing untrusted display names against path traversal, computing an incremental SHA-256 digest, and rejecting empty, binary, 3D, or malformed files with explicit `CadIncomingImportState.Failed` dialogs.
 - If the active workspace session has unsaved modifications (`isDocumentDirty == true`), the incoming document remains staged safely in app-private storage while `UnsavedDrawingConfirmationDialog` lets the user choose **Save and Continue**, **Discard and Continue**, or **Stay Here**, surviving screen rotation and temporary external URI grant expiration.
 
+
+
+## 5. Native Document Foundation for 3D
+
+Catalogue loads now restore the complete native `PcadProjectDocument`, including drawing settings, generated dimensions, dimension styles, constraints and locked titles. The repository uses DXF only to open legacy catalogue entries that have no native file; an invalid or unsupported native file never falls back to a potentially incomplete DXF cache. Catalogue writes use coordinated atomic file replacement.
+
+Schema 1/2 JSON remains the supported native format. Future/invalid schema versions, unknown required capabilities, and unknown entities (including block contents) fail the complete open rather than allowing a partial document to overwrite the original. Dimension styles are serialized as an optional schema 2 field; older files use the existing default style.
+
+The Home document picker and external `ACTION_VIEW` now share the bounded staging, validation, hashing, progress/cancel and unsaved-session protection pipeline. The picker asks about unsaved work after validating the selected candidate, rather than before file selection. This foundation does not add mesh/solid import support or change the advertised 2D format scope. See [the 3D implementation plan](plans/3D_MODELING_IMPLEMENTATION_PLAN.md) for subsequent milestones.
+
+
+## 6. Packaged 3D Storage Backend
+
+The standalone `CadProjectPackage` codec supports complete `CadDocument` values with drawing metadata and 3D scenes. Mixed documents use a versioned ZIP package with binary meshes; planar documents remain legacy JSON. See [the package specification](3D_PROJECT_PACKAGE.md) for versioning, limits and integrity checks. The complete-document API is now used by workspace state, catalogue IO, explicit saves and checkpoints; see [the integration notes](3D_WORKSPACE_STORAGE.md). External package/mesh imports and the 3D viewport are still disabled, so external format advertisements remain unchanged.
