@@ -28,6 +28,7 @@ All runtime libraries compiled into the PrecisionCAD Studio Android application 
 | **AndroidX Room Persistence** | `androidx.room:room-runtime`<br>`androidx.room:room-ktx`<br>`androidx.room:room-compiler` (KSP) | `2.8.5` | `Apache-2.0` | Android Open Source Project (<https://developer.android.com/training/data-storage/room>) |
 | **Kotlin Standard Library & Coroutines** | `org.jetbrains.kotlin:kotlin-stdlib`<br>`org.jetbrains.kotlinx:kotlinx-coroutines-core`<br>`org.jetbrains.kotlinx:kotlinx-coroutines-android` | Kotlin `2.4.21`<br>Coroutines `1.11.0` | `Apache-2.0` | JetBrains s.r.o. (<https://github.com/JetBrains/kotlin>, <https://github.com/Kotlin/kotlinx.coroutines>) |
 | **Square Moshi & Okio** | `com.squareup.moshi:moshi`<br>`com.squareup.moshi:moshi-kotlin`<br>`com.squareup.moshi:moshi-kotlin-codegen` (KSP)<br>`com.squareup.okio:okio` (transitive) | `1.15.2` | `Apache-2.0` | Block, Inc. / Square (<https://github.com/square/moshi>, <https://github.com/square/okio>) |
+| **Google Filament** | `com.google.android.filament:filament-android` | `1.81.1` | `Apache-2.0` | Google LLC (<https://github.com/google/filament>) |
 
 ---
 
@@ -47,6 +48,7 @@ The following plugins and test frameworks are used during Gradle compilation, st
 | **Robolectric** | `org.robolectric:robolectric` | `4.17` | `MIT` / `Apache-2.0` | Local JVM unit test environment only |
 | **AndroidX Test & Espresso** | `androidx.test:core` (`1.7.0`)<br>`androidx.test:runner` (`1.7.0`)<br>`androidx.test.ext:junit` (`1.3.0`)<br>`androidx.test.espresso:espresso-core` (`3.7.0`)<br>`androidx.compose.ui:ui-test-junit4`<br>`androidx.compose.ui:ui-test-manifest` | BOM `2026.09.00` / `1.7.0` / `1.3.0` / `3.7.0` | `Apache-2.0` | Unit, debug, and instrumentation test suites only |
 | **Kotlinx Coroutines Test** | `org.jetbrains.kotlinx:kotlinx-coroutines-test` | `1.11.0` | `Apache-2.0` | Unit test suite only |
+| **Google Filament Material Compiler (`matc`)** | Host build-time tool (`matc`, shader material format `81`) | `1.81.1` | `Apache-2.0` | Precompiles `.mat` sources into `.filamat` binaries offline (`filamat-android` is not shipped) |
 
 ---
 

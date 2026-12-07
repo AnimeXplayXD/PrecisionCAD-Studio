@@ -160,9 +160,12 @@ import com.precisioncad.studio.cad.model.WorkspaceSpace
 import com.precisioncad.studio.cad.update.CadReleaseEntry
 import com.precisioncad.studio.cad.update.CadUpdateUiState
 import java.util.Locale
+import com.precisioncad.studio.cad.render3d.PreparedScene3D
+import com.precisioncad.studio.cad.render3d.RenderPresentationState3D
+import com.precisioncad.studio.ui.components.Cad3DFloatingPillBar
+import com.precisioncad.studio.ui.components.Cad3DViewportHost
 import com.precisioncad.studio.ui.components.CadDeckIdleTimerState
 import com.precisioncad.studio.ui.components.CadReleaseCatalogueDialog
-import com.precisioncad.studio.ui.components.Cad3DViewport
 import com.precisioncad.studio.ui.components.CadViewportCanvas
 import com.precisioncad.studio.ui.components.CardPeekDirection
 import com.precisioncad.studio.ui.components.CommandCompatibilityMatrixDialog
@@ -209,6 +212,7 @@ fun CadWorkspaceScreen(
     val releaseCatalogue by viewModel.releaseCatalogue.collectAsStateWithLifecycle()
     val updatesBehindCount by viewModel.updatesBehindCount.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
+    val preparedScene3D by viewModel.preparedScene3D.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val density = LocalDensity.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -410,49 +414,18 @@ fun CadWorkspaceScreen(
                         )
                     }
             ) {
-                // 1. Stable Full-Screen 2D Technical CAD Viewport Canvas
-                if (uiState.show3DViewport && uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
-                    Cad3DViewport(requireNotNull(uiState.scene3D), uiState.camera3D, uiState.selected3DNodeId,
-                        viewModel::orbit3D, viewModel::navigate3D, viewModel::pick3D,
-                        { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }, viewModel::update3DViewportDimensions)
-                } else {
-                CadViewportCanvas(
-                    workspaceSpace = uiState.workspaceSpace,
-                    sheetSetup = uiState.sheetSetup,
-                    gridSnapConfig = uiState.gridSnapConfig,
-                    storageUnit = uiState.storageUnit,
-                    displayUnit = uiState.displayUnit,
-                    precision = uiState.precision,
-                    dimensionStyle = uiState.dimensionStyle,
-                    layers = uiState.layers,
-                    entities = uiState.entities,
-                    blocks = uiState.blocks,
-                    selectedEntityIds = uiState.selectedEntityIds,
-                    isolatedEntityIds = uiState.isolatedEntityIds,
+                // 1. Stable Full-Screen 2D Technical CAD Viewport or Choreographed 3D Studio Host
+                CadWorkspaceViewportStage(
+                    uiState = uiState,
+                    preparedScene3D = preparedScene3D,
                     previewEntities = previewEntities,
-                    cursorModelPos = uiState.snappedCursorModelPos,
-                    activeSnapCandidate = uiState.activeSnapCandidate,
-                    referencePoint = uiState.commandStepPoints.lastOrNull(),
-                    polarPreview = uiState.polarPreview,
-                    selectionBoxDrag = uiState.selectionBoxDrag,
-                    viewport = uiState.viewport,
-                    isToolDrawerOpen = uiState.toolDrawerState == ToolDrawerState.EXPANDED,
-                    onViewportChanged = viewModel::updateViewport,
-                    onViewportSizeChanged = viewModel::updateViewportDimensions,
-                    onGestureStateChanged = viewModel::onViewportGestureStateChanged,
-                    onRevealToolDrawer = { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }
+                    viewModel = viewModel
                 )
-                }
-                if (uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
-                    Row(Modifier.align(Alignment.TopEnd).zIndex(4f).padding(top = 140.dp, end = 12.dp)) {
-                        TextButton(onClick = { viewModel.show3DViewport(!uiState.show3DViewport) }, modifier = Modifier.testTag("toggle_3d_preview")) { Text(if (uiState.show3DViewport) "2D" else "Preview 3D") }
-                        if (uiState.show3DViewport) {
-                            TextButton(onClick = viewModel::fit3DViewport, modifier = Modifier.testTag("fit_3d_preview")) { Text("Fit") }
-                            TextButton(onClick = { viewModel.set3DView(false) }) { Text("Iso") }
-                            TextButton(onClick = { viewModel.set3DView(true) }, modifier = Modifier.testTag("top_3d_preview")) { Text("Top") }
-                        }
-                    }
-                }
+                CadWorkspace3DPillOverlay(
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                )
 
                 // 2. Top Overlay Stack: Engineering Header Bar + Transient Notification + Floating Status HUD
                 Column(
@@ -724,48 +697,17 @@ fun CadWorkspaceScreen(
                                 )
                             }
                     ) {
-                        if (uiState.show3DViewport && uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
-                            Cad3DViewport(requireNotNull(uiState.scene3D), uiState.camera3D, uiState.selected3DNodeId,
-                                viewModel::orbit3D, viewModel::navigate3D, viewModel::pick3D,
-                                { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }, viewModel::update3DViewportDimensions)
-                        } else {
-                        CadViewportCanvas(
-                            workspaceSpace = uiState.workspaceSpace,
-                            sheetSetup = uiState.sheetSetup,
-                            gridSnapConfig = uiState.gridSnapConfig,
-                            storageUnit = uiState.storageUnit,
-                            displayUnit = uiState.displayUnit,
-                            precision = uiState.precision,
-                            dimensionStyle = uiState.dimensionStyle,
-                            layers = uiState.layers,
-                            entities = uiState.entities,
-                            blocks = uiState.blocks,
-                            selectedEntityIds = uiState.selectedEntityIds,
-                            isolatedEntityIds = uiState.isolatedEntityIds,
+                        CadWorkspaceViewportStage(
+                            uiState = uiState,
+                            preparedScene3D = preparedScene3D,
                             previewEntities = previewEntities,
-                            cursorModelPos = uiState.snappedCursorModelPos,
-                            activeSnapCandidate = uiState.activeSnapCandidate,
-                            referencePoint = uiState.commandStepPoints.lastOrNull(),
-                            polarPreview = uiState.polarPreview,
-                            selectionBoxDrag = uiState.selectionBoxDrag,
-                            viewport = uiState.viewport,
-                            isToolDrawerOpen = uiState.toolDrawerState == ToolDrawerState.EXPANDED,
-                            onViewportChanged = viewModel::updateViewport,
-                            onViewportSizeChanged = viewModel::updateViewportDimensions,
-                            onGestureStateChanged = viewModel::onViewportGestureStateChanged,
-                            onRevealToolDrawer = { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }
+                            viewModel = viewModel
                         )
-                        }
-                        if (uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
-                            Row(Modifier.align(Alignment.TopEnd).zIndex(4f).padding(top = 44.dp, end = 12.dp)) {
-                                TextButton(onClick = { viewModel.show3DViewport(!uiState.show3DViewport) }, modifier = Modifier.testTag("toggle_3d_preview")) { Text(if (uiState.show3DViewport) "2D" else "Preview 3D") }
-                                if (uiState.show3DViewport) {
-                                    TextButton(onClick = viewModel::fit3DViewport, modifier = Modifier.testTag("fit_3d_preview")) { Text("Fit") }
-                                    TextButton(onClick = { viewModel.set3DView(false) }) { Text("Iso") }
-                                    TextButton(onClick = { viewModel.set3DView(true) }, modifier = Modifier.testTag("top_3d_preview")) { Text("Top") }
-                                }
-                            }
-                        }
+                        CadWorkspace3DPillOverlay(
+                            uiState = uiState,
+                            viewModel = viewModel,
+                            modifier = Modifier.align(Alignment.TopEnd)
+                        )
 
                         ViewportFloatingStatusHud(
                             uiState = uiState,
@@ -4286,6 +4228,121 @@ private fun formatExternalByteCount(bytes: Long): String {
         bytes < 1024L * 1024L -> String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0)
         else -> String.format(Locale.ROOT, "%.2f MB", bytes / (1024.0 * 1024.0))
     }
+}
+
+@Composable
+private fun CadWorkspaceViewportStage(
+    uiState: CadWorkspaceUiState,
+    preparedScene3D: PreparedScene3D?,
+    previewEntities: List<com.precisioncad.studio.cad.model.CadEntity>,
+    viewModel: CadWorkspaceViewModel
+) {
+    if (uiState.show3DViewport && uiState.has3DContent && uiState.workspaceSpace == WorkspaceSpace.MODEL_SPACE) {
+        val presentation = RenderPresentationState3D(
+            progress = if (uiState.isTransitioning3D) uiState.transitionProgress3D else 1f,
+            explodeFactor = uiState.explodeFactor3D,
+            renderStyle = uiState.renderStyle3D,
+            atmosphere = uiState.atmosphere3D,
+            frameState = uiState.transitionFrame3D
+        )
+        Cad3DViewportHost(
+            scene = requireNotNull(uiState.scene3D),
+            prewarmedPreparedScene = preparedScene3D,
+            camera = uiState.camera3D,
+            selectedId = uiState.selected3DNodeId,
+            storageUnit = uiState.storageUnit,
+            displayUnit = uiState.displayUnit,
+            viewportWidthPx = uiState.viewportWidthPx.toInt().coerceAtLeast(1),
+            viewportHeightPx = uiState.viewportHeightPx.toInt().coerceAtLeast(1),
+            isTransitioning = uiState.isTransitioning3D,
+            transitionProgress = uiState.transitionProgress3D,
+            transitionTarget3D = uiState.transitionTarget3D,
+            transitionNonce = uiState.transitionNonce3D,
+            transitionPace = uiState.transitionPace3D,
+            presentation = presentation,
+            showDimensionGuides = uiState.show3DDimensionGuides,
+            useFilamentBackend = uiState.useFilamentBackend3D,
+            onBackendResolved = viewModel::on3DBackendResolved,
+            onOrbit = viewModel::orbit3D,
+            onNavigate = viewModel::navigate3D,
+            onPick = viewModel::pick3D,
+            onRevealDrawer = { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) },
+            onViewportSize = viewModel::update3DViewportDimensions,
+            onTransitionProgress = viewModel::on3DTransitionProgress,
+            onTransitionComplete = viewModel::complete3DTransition
+        )
+    } else {
+        CadViewportCanvas(
+            workspaceSpace = uiState.workspaceSpace,
+            sheetSetup = uiState.sheetSetup,
+            gridSnapConfig = uiState.gridSnapConfig,
+            storageUnit = uiState.storageUnit,
+            displayUnit = uiState.displayUnit,
+            precision = uiState.precision,
+            dimensionStyle = uiState.dimensionStyle,
+            layers = uiState.layers,
+            entities = uiState.entities,
+            blocks = uiState.blocks,
+            selectedEntityIds = uiState.selectedEntityIds,
+            isolatedEntityIds = uiState.isolatedEntityIds,
+            previewEntities = previewEntities,
+            cursorModelPos = uiState.snappedCursorModelPos,
+            activeSnapCandidate = uiState.activeSnapCandidate,
+            referencePoint = uiState.commandStepPoints.lastOrNull(),
+            polarPreview = uiState.polarPreview,
+            selectionBoxDrag = uiState.selectionBoxDrag,
+            viewport = uiState.viewport,
+            isToolDrawerOpen = uiState.toolDrawerState == ToolDrawerState.EXPANDED,
+            onViewportChanged = viewModel::updateViewport,
+            onViewportSizeChanged = viewModel::updateViewportDimensions,
+            onGestureStateChanged = viewModel::onViewportGestureStateChanged,
+            onRevealToolDrawer = { viewModel.setToolDrawerState(ToolDrawerState.EXPANDED) }
+        )
+    }
+}
+
+@Composable
+private fun CadWorkspace3DPillOverlay(
+    uiState: CadWorkspaceUiState,
+    viewModel: CadWorkspaceViewModel,
+    modifier: Modifier = Modifier
+) {
+    if (!uiState.has3DContent || uiState.workspaceSpace != WorkspaceSpace.MODEL_SPACE) return
+    val density = LocalDensity.current
+    val rect = uiState.usableViewportRect
+    val topSafeDp = with(density) { rect.topPx.coerceAtLeast(0f).toDp() } + 6.dp
+    val maxSafeWidth = with(density) { (rect.rightPx - rect.leftPx - 24f).coerceAtLeast(160f).toDp() }
+    val maxSafeHeight = with(density) { (rect.bottomPx - rect.topPx - 24f).coerceAtLeast(120f).toDp() }
+
+    Cad3DFloatingPillBar(
+        show3DViewport = uiState.show3DViewport,
+        isTransitioning3D = uiState.isTransitioning3D,
+        activePreset = uiState.cameraPreset3D,
+        projectionMode = uiState.projectionMode3D,
+        renderStyle = uiState.renderStyle3D,
+        atmosphere = uiState.atmosphere3D,
+        transitionPace = uiState.transitionPace3D,
+        explodeFactor = uiState.explodeFactor3D,
+        showDimensionGuides = uiState.show3DDimensionGuides,
+        useFilamentBackend = uiState.useFilamentBackend3D,
+        activeBackendLabel = uiState.activeBackendLabel3D,
+        maxSafeWidth = maxSafeWidth,
+        maxSafeHeight = maxSafeHeight,
+        onToggle3D = { viewModel.show3DViewport(!uiState.show3DViewport) },
+        onFit = viewModel::fit3DViewport,
+        onSelectPreset = viewModel::select3DCameraPreset,
+        onToggleProjection = viewModel::toggle3DProjectionMode,
+        onSkipTransition = viewModel::skip3DTransition,
+        onSelectRenderStyle = viewModel::set3DRenderStyle,
+        onSelectAtmosphere = viewModel::set3DAtmosphere,
+        onSelectPace = viewModel::set3DTransitionPace,
+        onExplodeChanged = viewModel::set3DExplodeFactor,
+        onToggleDimensionGuides = viewModel::toggle3DDimensionGuides,
+        onToggleBackend = { viewModel.set3DUseFilamentBackend(!uiState.useFilamentBackend3D) },
+        modifier = modifier
+            .zIndex(4f)
+            .padding(top = topSafeDp, end = 12.dp)
+    )
 }
 
 

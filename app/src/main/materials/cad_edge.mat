@@ -1,0 +1,15 @@
+material {
+    name : CadEdge,
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    parameters : [
+        { type : float4, name : edgeColor }
+    ]
+}
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        material.baseColor = materialParams.edgeColor;
+    }
+}

@@ -1,34 +1,22 @@
-# Opt-in 3D viewport prototype
+# Opt-in 3D Viewport & Cinematic Studio Preview
 
-Mixed projects now offer **Preview 3D** in Model Space, in both portrait and landscape. The default remains the existing 2D canvas; Paper Space always uses that canvas. The preview displays mesh objects only, with opaque layer colors, flat lighting, a depth buffer and a selected-object highlight. It does not project or display planar drawing entities, materials, textures or solid features. External package/mesh import remains disabled in this increment.
+Mixed projects offer **Preview 3D** in Model Space in both portrait and landscape (`has3DContent && WorkspaceSpace.MODEL_SPACE`). Pure 2D projects remain gated on the 2D drafting `CadViewportCanvas` without implicit extrusion or geometry mutation; Paper Space always uses the 2D canvas.
 
-## Camera and interaction
+## Camera, Choreography & Pill Controls
 
-- One-finger drag orbits; two-finger drag/pinch pans/zooms. A one-finger swipe beginning in the left-edge strip opens the existing drawer. After a two-finger gesture loses a pointer, further motion is suppressed until the gesture ends.
-- A stationary tap selects the nearest visible triangle/object. Hidden and frozen objects are ignored. Locked objects can be inspected; the preview has no editing tools.
-- Fit, Iso and Top controls use an orthographic camera. Fit respects the usable viewport between existing overlays. Switching to 2D and back preserves the camera, and activity recreation retains it in the ViewModel.
-- Camera navigation and selection are session state and do not dirty the document or enter undo history. The planar camera is separate. Camera positions/spans are rescaled when storage units change, including undo/redo of unit changes.
+- **Engineering Defaults & Projection:** `ISO` and `TOP` presets settle into `ORTHOGRAPHIC` projection; `HERO`, `LOW`, and `ORBIT` settle into `PERSPECTIVE`. An **Ortho / Persp** toggle in the pill bar overrides the active camera projection and retains the choice for the session across 2D <-> 3D transitions.
+- **Seamless 2D <-> 3D Transition:** `CinematicChoreographer3D` aligns `progress = 0` overhead (`azimuth = -90°`) with the 2D `ViewportTransform` projection before animating camera orientation, staggered layer extrusion, ground/scan ring, and letterbox framing. Transitions are locked to gestures while running, expose an inline **Skip** button, and honor `ANIMATOR_DURATION_SCALE == 0` (`0.15s` reduced-motion completion).
+- **Collapsible Floating Pill Bar (`Cad3DFloatingPillBar`):** Keeps `TopEngineeringHeaderBar` and `VirtualCursorControllerDeck` untouched. Default view exposes `2D`/`Preview 3D`, `Fit`, `Iso`, `Top`, `Ortho/Persp`, contextual `Skip`, and `Studio`. Expanding `Studio` reveals camera presets, render styles (`PBR`, `Clay`, `Blueprint`), atmosphere presets (`Gallery`, `Golden`, `Nocturne`), transition pace (`Crisp`, `Dramatic`), a presentation-only `Explode` slider, an `Extents` dimension guide toggle, and an `Engine` switcher (`Filament` / `GLES2`), constrained inside safe viewport bounds in both portrait and landscape.
+- **Interaction & Presentation-Only Invariants:** One-finger drag orbits, two-finger drag/pinch pans/zooms, left-edge swipe opens the tool drawer, and stationary tap picks the nearest visible geometry. Reveal extrusion and explode transforms live in `ScenePresentation3D` only: they never alter saved `Model3DScene` geometry, entities, undo history, `documentRevision`, or `isDocumentDirty`. Both `ScenePicking3D` and `CadDimensionOverlay3D` witness/dimension anchors track displayed transforms while numeric callouts report true unscaled model measurements formatted with `CadNumberFormatter` (`Locale.ROOT`) in `displayUnit`.
 
-Camera projection, ray construction, fitting and picking use double precision. Mesh coordinates are centered in local double precision before conversion to GPU floats; per-instance matrices subtract the camera target before conversion. Large world translations therefore do not erase small local mesh features merely by converting full world positions to float.
+## Dual-Backend Renderer (`Filament` + `GLES2`)
 
-## Renderer decision and lifecycle
+- **Primary Backend (`FilamentCadRenderer`):** Uses `com.google.android.filament:filament-android:1.81.1` standalone (omitting `filament-utils-android`, `gltfio-android`, and runtime shader compiler `filamat-android`) with universal APK packaging (`splits.abi.isEnable = false`, `extractNativeLibs=false`, 16 KB ELF alignment). `.mat` shaders in `app/src/main/materials/` are precompiled offline with pinned `matc` `v1.81.1` (format `81`, `-p mobile -a opengl -a vulkan`) into `app/src/main/assets/materials/*.filamat`.
+- **Vulkan Primary + Crash-Guarded Fallback:** `FilamentEngineFactory` selects `Engine.Backend.VULKAN` on Vulkan hardware-eligible devices (`API >= 29`), records a `PROBING` state before engine creation and marks `VERIFIED` on the first rendered frame, and automatically falls back to `Engine.Backend.OPENGL` if probe fails or on initialization error (plus `SurfaceView` runtime fallback to `CadMeshRenderer` if Filament fails to initialize).
+- **Fallback Backend (`CadMeshRenderer`):** OpenGL ES 2.0 renderer remains selectable at runtime and acts as automatic fallback behind the shared `CadRenderer3D` interface with Z-up `Double`-precision floating-origin camera matrices, 3-point lighting, feature edges, and ground/scan-ring shader pass.
 
-This is a focused renderer prototype using Android's built-in OpenGL ES 2.0 APIs, with no new dependency, ABI or minimum-Android change. The original plan's Filament candidate is still relevant for a broader material/glTF renderer; this prototype establishes the narrow mesh/camera/Compose boundary before that decision. It is not a claim that the full planned renderer is complete.
+## Verification Boundaries
 
-CPU mesh preparation runs on a worker. The GL thread owns shader programs and VBOs, shares buffers between instances of an immutable mesh asset, and reuses them when only camera/selection/instance transforms change. Removed assets release buffers, context creation rebuilds the cache, and the Compose host pauses/resumes with lifecycle events and releases renderer resources when removed. Rendering is requested only for changes.
-
-Prototype limits are 250,000 visible triangles (counting instances) and 2,048 visible mesh objects. Unsupported geometry range, preparation failures or renderer errors display a fallback message while the 2D return control remains available. These limits are safeguards, not measured performance guarantees. Picking currently tests triangles directly on a worker; spatial acceleration, robust GPU capability/driver validation and large-model profiling remain outstanding. The prototype has no perspective camera, feature-edge mode, grid/axes, model tree, gizmos or model editing UI yet.
-
-## Verification boundaries
-
-`CadViewport3DTest` checks projection/ray agreement, large-coordinate recentering, fit in both aspect ratios and overlay rectangles, navigation, unit scaling, pole views, nearest-instance selection, visibility and rendering budgets. Activity/Compose regressions check Preview 3D controls, return to 2D, camera retention, activity recreation and unchanged document revisions. JVM UI tests substitute a plain native View; they do not validate OpenGL output.
-
-`Cad3DGpuInstrumentedTest` creates EGL pbuffer contexts and checks shader output, depth occlusion and context recreation using pixel readback. Run it on an Android GPU device or emulator:
-
-```sh
-./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.precisioncad.studio.test.Cad3DGpuInstrumentedTest
-```
-
-ADB access was requested and allowed on 7 December 2026. Its server now starts successfully, but `adb devices -l` reports no attached devices. No emulator binary/system image or KVM device is available in this environment. The GPU test is compiled but remains unexecuted because there is no Android test target. Real SurfaceView/Compose overlay behavior, touch interaction, background/resume and rotation, frame time, GPU memory and device compatibility must be validated before making the preview the default or enabling broad model imports.
-
-Validation in this increment: all 81 JVM/Robolectric tests passed; `:app:compileDebugAndroidTestKotlin` and `:app:lintRelease` passed. The EGL pixel/depth/context test is compiled but unexecuted. No frame-rate, GPU-memory or device-compatibility claim is made.
+- **JVM & Robolectric Suites:** `CadScene3DTest`, `CadViewport3DTest`, `CadCinematicChoreographerTest`, and `Cad3DStudioRobolectricTest` verify Z-up double precision, 2D-to-3D projection continuity, staggered layer reveal, displayed-transform picking and display-unit dimension overlays, Paper Space and 2D-only gating, session `Ortho/Persp` retention, `Skip` & reduced motion, zero document mutation, and portrait/landscape pill-bar safe bounds. JVM UI tests substitute a plain `View` via `Cad3DViewportRuntime.surfaceFactoryOverrideForTesting`.
+- **On-Device GPU & Lifecycle Suite (`Cad3DGpuInstrumentedTest`):** Executed on physical hardware (`2311DRK48I`, Android API 37, `arm64-v8a`, hardware Vulkan 1.3) verifying OpenGL ES 2.0 depth occlusion and presentation passes, Filament Vulkan & OpenGL fallback depth occlusion and presentation passes with pixel readback, `"PROBING"` crash-guard fallback, and live `MainActivity` `Cad3DViewport` Compose mounting across `onPause`/`onResume`, `Filament <-> GLES2` backend toggle, `Activity.recreate()`, and clean teardown back to 2D.
+- **Measured Footprint Impact (Phase 0):** Universal release APK grew from `14,969,502 B` baseline to `26,764,119 B` (`+11.25 MiB` universal across ABIs; `+2,885,208 B` on `arm64-v8a` `libfilament-jni.so`, vs `+24.58 MiB` if `filament-utils-android` were included).

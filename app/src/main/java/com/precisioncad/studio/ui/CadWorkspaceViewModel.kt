@@ -5,8 +5,22 @@ import com.precisioncad.studio.cad.model3d.Model3DScene
 import com.precisioncad.studio.cad.model3d.MeshAsset
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
+import com.precisioncad.studio.cad.render3d.AtmosphereId
+import com.precisioncad.studio.cad.render3d.CadRendererBackendKind
 import com.precisioncad.studio.cad.render3d.Camera3D
+import com.precisioncad.studio.cad.render3d.CameraPresetId
+import com.precisioncad.studio.cad.render3d.CameraProjectionMode
+import com.precisioncad.studio.cad.render3d.CinematicChoreographer3D
+import com.precisioncad.studio.cad.render3d.CinematicFrameState3D
+import com.precisioncad.studio.cad.render3d.PreparedScene3D
+import com.precisioncad.studio.cad.render3d.RenderStyleId
 import com.precisioncad.studio.cad.render3d.ScenePicking3D
+import com.precisioncad.studio.cad.render3d.ScenePresentation3D
+import com.precisioncad.studio.cad.render3d.ScenePresentationInput3D
+import com.precisioncad.studio.cad.render3d.TransitionPace
+import com.precisioncad.studio.cad.render3d.prepareScene3D
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -238,6 +252,20 @@ data class CadWorkspaceUiState(
     val fitted3DViewport: Boolean = false,
     val camera3D: Camera3D = Camera3D(),
     val selected3DNodeId: String? = null,
+    val isTransitioning3D: Boolean = false,
+    val transitionProgress3D: Float = 0f,
+    val transitionTarget3D: Boolean = false,
+    val transitionNonce3D: Long = 0L,
+    val transitionFrame3D: CinematicFrameState3D? = null,
+    val cameraPreset3D: CameraPresetId = CameraPresetId.ISO,
+    val projectionMode3D: CameraProjectionMode = CameraProjectionMode.ORTHOGRAPHIC,
+    val renderStyle3D: RenderStyleId = RenderStyleId.PBR,
+    val atmosphere3D: AtmosphereId = AtmosphereId.GALLERY,
+    val transitionPace3D: TransitionPace = TransitionPace.CRISP,
+    val explodeFactor3D: Float = 0f,
+    val show3DDimensionGuides: Boolean = true,
+    val useFilamentBackend3D: Boolean = true,
+    val activeBackendLabel3D: String = "OpenGL ES 2.0",
     val entities: List<CadEntity> = emptyList(),
     val blocks: Map<String, BlockDefinition> = emptyMap(),
     val selectedEntityIds: Set<String> = emptySet(),
@@ -344,6 +372,11 @@ class CadWorkspaceViewModel private constructor(
     private var nextRevisionCounter: Long = 1L
     private var pick3DRequestId = 0L
     private var projectLoadRequestId: Long = 0L
+    private var transitionStartCamera3D: Camera3D? = null
+    private var transitionEndCamera3D: Camera3D? = null
+
+    private val _preparedScene3D = MutableStateFlow<PreparedScene3D?>(null)
+    val preparedScene3D: StateFlow<PreparedScene3D?> = _preparedScene3D.asStateFlow()
 
     var lastQuickSaveFile: File? = null
         private set
@@ -358,6 +391,21 @@ class CadWorkspaceViewModel private constructor(
     init {
         viewModelScope.launch {
             repository.cleanupUntouchedLegacyTemplatesOnce()
+        }
+        viewModelScope.launch {
+            uiState.map { it.scene3D }.distinctUntilChanged().collect { scene ->
+                _preparedScene3D.value = if (scene == null) {
+                    null
+                } else {
+                    try {
+                        withContext(Dispatchers.Default) { prepareScene3D(scene) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
         }
         restorePendingExternalImportIfNeeded()
         updateRepository.checkForUpdates(manual = false)
@@ -413,10 +461,134 @@ class CadWorkspaceViewModel private constructor(
         }, scene.assets.values, layers)
     }
 
+    private fun fitCameraForBounds(baseCamera: Camera3D, bounds: com.precisioncad.studio.cad.model3d.BoundingBox3D?): Camera3D? {
+        val st = _uiState.value
+        val width = st.viewportWidthPx.toInt().coerceAtLeast(1)
+        val height = st.viewportHeightPx.toInt().coerceAtLeast(1)
+        val rect = st.usableViewportRect
+        val left = rect.leftPx.toDouble().coerceIn(0.0, width - 1.0)
+        val top = rect.topPx.toDouble().coerceIn(0.0, height - 1.0)
+        val right = rect.rightPx.toDouble().coerceIn(left + 1, width.toDouble())
+        val bottom = rect.bottomPx.toDouble().coerceIn(top + 1, height.toDouble())
+        return runCatching { baseCamera.fitViewport(bounds, width, height, left, top, right, bottom) }.getOrNull()
+    }
+
     fun show3DViewport(show: Boolean) {
-        if (show && !_uiState.value.has3DContent) return
-        _uiState.update { it.copy(show3DViewport = show) }
-        if (show && !_uiState.value.fitted3DViewport) fit3DViewport()
+        val st = _uiState.value
+        if (show && !st.has3DContent) return
+        val scene = st.scene3D
+        val width = st.viewportWidthPx.toInt().coerceAtLeast(1)
+        val height = st.viewportHeightPx.toInt().coerceAtLeast(1)
+        val startCam = CinematicChoreographer3D.cameraFromPlanarViewport(st.viewport, width, height)
+
+        if (show) {
+            val presInput = ScenePresentationInput3D(1f, st.explodeFactor3D)
+            val bounds = scene?.let { ScenePresentation3D.displayedWorldBounds(it, presInput) }
+            val endCam = if (st.fitted3DViewport) {
+                st.camera3D.withProjectionMode(st.projectionMode3D)
+            } else {
+                val spec = CinematicChoreographer3D.cameraPresets.getValue(st.cameraPreset3D)
+                val seed = Camera3D(
+                    azimuth = spec.azimuthDeg,
+                    elevation = spec.elevationDeg,
+                    projectionMode = st.projectionMode3D,
+                    fovDegrees = spec.fovDegrees
+                )
+                fitCameraForBounds(seed, bounds) ?: seed
+            }
+            transitionStartCamera3D = startCam
+            transitionEndCamera3D = endCam
+            val frame = CinematicChoreographer3D.computeFrameBetween(
+                progress = 0f,
+                startCamera = startCam,
+                endCamera = endCam,
+                presetId = st.cameraPreset3D,
+                sceneBounds = bounds
+            )
+            _uiState.update {
+                it.copy(
+                    show3DViewport = true,
+                    isTransitioning3D = true,
+                    transitionProgress3D = 0f,
+                    transitionTarget3D = true,
+                    transitionNonce3D = it.transitionNonce3D + 1L,
+                    transitionFrame3D = frame,
+                    camera3D = frame.camera,
+                    fitted3DViewport = true
+                )
+            }
+        } else {
+            if (!st.show3DViewport) return
+            val endCam = st.camera3D
+            transitionStartCamera3D = startCam
+            transitionEndCamera3D = endCam
+            val startP = if (st.isTransitioning3D) st.transitionProgress3D else 1f
+            val bounds = scene?.let { ScenePresentation3D.displayedWorldBounds(it, ScenePresentationInput3D(startP, st.explodeFactor3D)) }
+            val frame = CinematicChoreographer3D.computeFrameBetween(
+                progress = startP,
+                startCamera = startCam,
+                endCamera = endCam,
+                presetId = st.cameraPreset3D,
+                sceneBounds = bounds
+            )
+            _uiState.update {
+                it.copy(
+                    isTransitioning3D = true,
+                    transitionProgress3D = startP,
+                    transitionTarget3D = false,
+                    transitionNonce3D = it.transitionNonce3D + 1L,
+                    transitionFrame3D = frame
+                )
+            }
+        }
+    }
+
+    fun on3DTransitionProgress(progress: Float) {
+        val st = _uiState.value
+        if (!st.isTransitioning3D) return
+        val p = progress.coerceIn(0f, 1f)
+        val width = st.viewportWidthPx.toInt().coerceAtLeast(1)
+        val height = st.viewportHeightPx.toInt().coerceAtLeast(1)
+        val startCam = transitionStartCamera3D
+            ?: CinematicChoreographer3D.cameraFromPlanarViewport(st.viewport, width, height).also { transitionStartCamera3D = it }
+        val endCam = transitionEndCamera3D ?: st.camera3D.also { transitionEndCamera3D = it }
+        val bounds = st.scene3D?.worldBounds()
+        val frame = CinematicChoreographer3D.computeFrameBetween(
+            progress = p,
+            startCamera = startCam,
+            endCamera = endCam,
+            presetId = st.cameraPreset3D,
+            sceneBounds = bounds
+        )
+        _uiState.update {
+            it.copy(
+                transitionProgress3D = p,
+                transitionFrame3D = frame,
+                camera3D = frame.camera
+            )
+        }
+    }
+
+    fun complete3DTransition() {
+        val st = _uiState.value
+        if (!st.isTransitioning3D) return
+        val endCam = transitionEndCamera3D ?: st.camera3D
+        val entering3D = st.transitionTarget3D
+        transitionStartCamera3D = null
+        transitionEndCamera3D = null
+        _uiState.update {
+            it.copy(
+                show3DViewport = entering3D,
+                isTransitioning3D = false,
+                transitionProgress3D = if (entering3D) 1f else 0f,
+                transitionFrame3D = null,
+                camera3D = endCam
+            )
+        }
+    }
+
+    fun skip3DTransition() {
+        complete3DTransition()
     }
 
     fun update3DViewportDimensions(width: Int, height: Int) {
@@ -425,20 +597,88 @@ class CadWorkspaceViewModel private constructor(
 
     fun fit3DViewport() {
         val st = _uiState.value
-        val width = st.viewportWidthPx.toInt().coerceAtLeast(1); val height = st.viewportHeightPx.toInt().coerceAtLeast(1)
-        val rect = st.usableViewportRect
-        val left = rect.leftPx.toDouble().coerceIn(0.0, width - 1.0)
-        val top = rect.topPx.toDouble().coerceIn(0.0, height - 1.0)
-        val right = rect.rightPx.toDouble().coerceIn(left + 1, width.toDouble())
-        val bottom = rect.bottomPx.toDouble().coerceIn(top + 1, height.toDouble())
-        runCatching { st.camera3D.fitViewport(st.scene3D?.worldBounds(), width, height, left, top, right, bottom) }.getOrNull()?.let { camera ->
+        val bounds = st.scene3D?.let {
+            ScenePresentation3D.displayedWorldBounds(it, ScenePresentationInput3D(1f, st.explodeFactor3D))
+        }
+        fitCameraForBounds(st.camera3D, bounds)?.let { camera ->
+            transitionEndCamera3D = camera
             _uiState.update { it.copy(camera3D = camera, fitted3DViewport = true) }
         }
     }
 
     fun set3DView(top: Boolean) {
-        _uiState.update { it.copy(camera3D = it.camera3D.copy(azimuth = if (top) -90.0 else 45.0, elevation = if (top) 90.0 else Camera3D.ISOMETRIC_ELEVATION)) }
-        fit3DViewport()
+        select3DCameraPreset(if (top) CameraPresetId.TOP else CameraPresetId.ISO)
+    }
+
+    fun select3DCameraPreset(presetId: CameraPresetId) {
+        val st = _uiState.value
+        val spec = CinematicChoreographer3D.cameraPresets.getValue(presetId)
+        val mode = presetId.defaultProjection
+        val seeded = st.camera3D.copy(
+            azimuth = spec.azimuthDeg,
+            elevation = spec.elevationDeg,
+            fovDegrees = spec.fovDegrees
+        ).withProjectionMode(mode)
+        val bounds = st.scene3D?.let {
+            ScenePresentation3D.displayedWorldBounds(it, ScenePresentationInput3D(1f, st.explodeFactor3D))
+        }
+        val fitted = fitCameraForBounds(seeded, bounds) ?: seeded
+        transitionStartCamera3D = null
+        transitionEndCamera3D = null
+        _uiState.update {
+            it.copy(
+                cameraPreset3D = presetId,
+                projectionMode3D = mode,
+                camera3D = fitted,
+                fitted3DViewport = true,
+                isTransitioning3D = false,
+                transitionProgress3D = if (it.show3DViewport) 1f else 0f,
+                transitionFrame3D = null
+            )
+        }
+    }
+
+    fun toggle3DProjectionMode() {
+        _uiState.update { st ->
+            val nextMode = if (st.projectionMode3D == CameraProjectionMode.ORTHOGRAPHIC) {
+                CameraProjectionMode.PERSPECTIVE
+            } else {
+                CameraProjectionMode.ORTHOGRAPHIC
+            }
+            val nextCam = st.camera3D.withProjectionMode(nextMode)
+            if (transitionEndCamera3D != null) {
+                transitionEndCamera3D = transitionEndCamera3D?.withProjectionMode(nextMode)
+            }
+            st.copy(projectionMode3D = nextMode, camera3D = nextCam)
+        }
+    }
+
+    fun set3DRenderStyle(style: RenderStyleId) {
+        _uiState.update { it.copy(renderStyle3D = style) }
+    }
+
+    fun set3DAtmosphere(atmosphere: AtmosphereId) {
+        _uiState.update { it.copy(atmosphere3D = atmosphere) }
+    }
+
+    fun set3DTransitionPace(pace: TransitionPace) {
+        _uiState.update { it.copy(transitionPace3D = pace) }
+    }
+
+    fun set3DExplodeFactor(factor: Float) {
+        _uiState.update { it.copy(explodeFactor3D = factor.coerceIn(0f, 1f)) }
+    }
+
+    fun toggle3DDimensionGuides() {
+        _uiState.update { it.copy(show3DDimensionGuides = !it.show3DDimensionGuides) }
+    }
+
+    fun set3DUseFilamentBackend(useFilament: Boolean) {
+        _uiState.update { it.copy(useFilamentBackend3D = useFilament) }
+    }
+
+    fun on3DBackendResolved(kind: CadRendererBackendKind) {
+        _uiState.update { it.copy(activeBackendLabel3D = kind.displayName) }
     }
 
     fun orbit3D(dx: Double, dy: Double) { _uiState.update { it.copy(camera3D = it.camera3D.orbit(dx, dy)) } }
@@ -448,10 +688,19 @@ class CadWorkspaceViewModel private constructor(
     fun pick3D(x: Double, y: Double, width: Int, height: Int) {
         val st = _uiState.value; val scene = st.scene3D ?: return
         if (width <= 0 || height <= 0) return
+        val presentation = ScenePresentationInput3D(
+            progress = if (st.isTransitioning3D) st.transitionProgress3D else 1f,
+            explodeFactor = st.explodeFactor3D
+        )
         val request = ++pick3DRequestId
         viewModelScope.launch {
             val selected = try { withContext(Dispatchers.Default) {
-                ScenePicking3D.pick(scene, st.camera3D.ray(x, y, width, height, st.camera3D.depth(scene.worldBounds())))
+                val bounds = ScenePresentation3D.displayedWorldBounds(scene, presentation)
+                ScenePicking3D.pick(
+                    scene = scene,
+                    ray = st.camera3D.ray(x, y, width, height, st.camera3D.depth(bounds)),
+                    presentation = presentation
+                )
             } } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (_: Exception) { null }
             if (request == pick3DRequestId && _uiState.value.show3DViewport && _uiState.value.scene3D === scene && _uiState.value.camera3D == st.camera3D)
@@ -982,6 +1231,10 @@ class CadWorkspaceViewModel private constructor(
                 show3DViewport = false,
                 fitted3DViewport = false,
                 selected3DNodeId = null,
+                isTransitioning3D = false,
+                transitionProgress3D = 0f,
+                transitionFrame3D = null,
+                explodeFactor3D = 0f,
                         currentProjectId = projectId,
                         currentProjectName = baseName,
                         explicitSavePath = "",
@@ -2064,6 +2317,8 @@ class CadWorkspaceViewModel private constructor(
         _uiState.update {
             it.copy(
                 workspaceSpace = next,
+                isTransitioning3D = false,
+                transitionFrame3D = null,
                 commandPromptBanner = msg
             )
         }
@@ -2264,6 +2519,8 @@ class CadWorkspaceViewModel private constructor(
                     MeshAsset(mesh.id, positions, mesh.copyIndices())
                 }, scene.layers.values)
             }
+            transitionStartCamera3D = transitionStartCamera3D?.rescaled(scaleFactor)
+            transitionEndCamera3D = transitionEndCamera3D?.rescaled(scaleFactor)
             val msg = "UNITS (Option B Active) • Rescaled model coordinates by ${String.format(Locale.ROOT, "%.4f", scaleFactor)} to ${targetUnit.symbol}"
             _uiState.update {
                 it.copy(
@@ -4508,6 +4765,10 @@ class CadWorkspaceViewModel private constructor(
                 show3DViewport = false,
                 fitted3DViewport = false,
                 selected3DNodeId = null,
+                isTransitioning3D = false,
+                transitionProgress3D = 0f,
+                transitionFrame3D = null,
+                explodeFactor3D = 0f,
                 entities = cleaned,
                 blocks = imported.blocks.associateBy { b -> b.name },
                 selectedEntityIds = emptySet(),
@@ -4535,6 +4796,8 @@ class CadWorkspaceViewModel private constructor(
     private fun restoreNativeDocument(doc: PcadProjectDocument, scene: Model3DScene? = null) {
         autoQuickSaveJob?.cancel()
         coordinatePreviewSnapshot = null
+        transitionStartCamera3D = null
+        transitionEndCamera3D = null
         projectLoadRequestId++
         undoStack.clear()
         redoStack.clear()
@@ -4555,6 +4818,15 @@ class CadWorkspaceViewModel private constructor(
                 fitted3DViewport = false,
                 camera3D = Camera3D(),
                 selected3DNodeId = null,
+                isTransitioning3D = false,
+                transitionProgress3D = 0f,
+                transitionTarget3D = false,
+                transitionFrame3D = null,
+                cameraPreset3D = CameraPresetId.ISO,
+                projectionMode3D = CameraProjectionMode.ORTHOGRAPHIC,
+                renderStyle3D = RenderStyleId.PBR,
+                atmosphere3D = AtmosphereId.GALLERY,
+                explodeFactor3D = 0f,
                 currentProjectId = doc.projectId,
                 currentProjectName = baseName,
                 explicitSavePath = doc.explicitSavePath,
@@ -4679,6 +4951,8 @@ class CadWorkspaceViewModel private constructor(
         autoQuickSaveJob?.cancel()
         undoStack.clear()
         redoStack.clear()
+        transitionStartCamera3D = null
+        transitionEndCamera3D = null
         val newId = "proj_${UUID.randomUUID().toString().take(8)}"
         val freshRev = nextRevisionCounter++
         prefs.edit { putString("display_unit", unit.name) }
@@ -4695,6 +4969,10 @@ class CadWorkspaceViewModel private constructor(
                 show3DViewport = false,
                 fitted3DViewport = false,
                 selected3DNodeId = null,
+                isTransitioning3D = false,
+                transitionProgress3D = 0f,
+                transitionFrame3D = null,
+                explodeFactor3D = 0f,
                 currentProjectId = newId,
                 explicitSavePath = "",
                 currentProjectName = name,

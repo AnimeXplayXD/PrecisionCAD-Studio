@@ -1,0 +1,49 @@
+material {
+    name : CadGroundRing,
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    doubleSided : true,
+    requires : [ uv0 ],
+    parameters : [
+        { type : float, name : quadHalfExtent },
+        { type : float, name : gridStep },
+        { type : float, name : gridOpacity },
+        { type : float, name : groundOpacity },
+        { type : float, name : scanRingRadius },
+        { type : float, name : scanRingOpacity },
+        { type : float3, name : groundTint }
+    ]
+}
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 worldXY = (getUV0() - vec2(0.5)) * (2.0 * materialParams.quadHalfExtent);
+        float dist = length(worldXY);
+        float stepSize = max(materialParams.gridStep, 1e-3);
+        vec2 cell = abs(fract(worldXY / stepSize - 0.5) - 0.5);
+        float lineDist = min(cell.x, cell.y) * stepSize;
+        float lineWidth = stepSize * 0.035;
+        float gridLine = 1.0 - smoothstep(0.0, lineWidth, lineDist);
+
+        float majorStep = stepSize * 5.0;
+        vec2 majorCell = abs(fract(worldXY / majorStep - 0.5) - 0.5);
+        float majorDist = min(majorCell.x, majorCell.y) * majorStep;
+        float majorLine = 1.0 - smoothstep(0.0, lineWidth * 1.5, majorDist);
+
+        float radialFade = 1.0 - smoothstep(materialParams.quadHalfExtent * 0.25, materialParams.quadHalfExtent * 0.95, dist);
+        float gridAlpha = clamp(gridLine * 0.35 + majorLine * 0.65, 0.0, 1.0) * materialParams.gridOpacity * radialFade;
+
+        float ringDelta = abs(dist - materialParams.scanRingRadius);
+        float ringWidth = max(materialParams.quadHalfExtent * 0.025, 0.25);
+        float ringGlow = exp(-pow(ringDelta / ringWidth, 2.0)) * materialParams.scanRingOpacity;
+
+        vec3 gridColor = vec3(0.24, 0.58, 0.85);
+        vec3 ringColor = vec3(0.43, 0.82, 1.00);
+        vec3 baseGround = materialParams.groundTint;
+
+        float totalAlpha = clamp(materialParams.groundOpacity * radialFade * 0.55 + gridAlpha + ringGlow, 0.0, 1.0);
+        vec3 rgb = baseGround * (materialParams.groundOpacity * radialFade * 0.55) + gridColor * gridAlpha + ringColor * ringGlow;
+        material.baseColor = vec4(rgb, totalAlpha);
+    }
+}

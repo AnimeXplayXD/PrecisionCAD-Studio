@@ -404,6 +404,34 @@ jobs:
               --tests 'com.precisioncad.studio.CadViewport3DTest' \
               --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
 
+      - name: Run Unit Tests (CadCinematicChoreographerTest)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-gradle-diagnostics.sh \
+            --watchdog-seconds 120 \
+            --hard-timeout-seconds 780 \
+            --label CadCinematicChoreographerTest \
+            --class-fqcn com.precisioncad.studio.CadCinematicChoreographerTest -- \
+            ./gradlew :app:testDebugUnitTest \
+              --tests 'com.precisioncad.studio.CadCinematicChoreographerTest' \
+              --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
+
+      - name: Run Robolectric UI Tests (Cad3DStudioRobolectricTest)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-gradle-diagnostics.sh \
+            --watchdog-seconds 120 \
+            --hard-timeout-seconds 780 \
+            --label Cad3DStudioRobolectricTest \
+            --class-fqcn com.precisioncad.studio.Cad3DStudioRobolectricTest -- \
+            ./gradlew :app:testDebugUnitTest \
+              --tests 'com.precisioncad.studio.Cad3DStudioRobolectricTest' \
+              --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --info --stacktrace
+
       - name: Run Unit Tests (CadProjectPackageTest)
         timeout-minutes: 15
         shell: bash

@@ -86,4 +86,55 @@ class CadViewport3DTest {
             prepareScene3D(Model3DScene((0..2048).map { SceneNode3D("n$it", meshAssetId = "triangle") }, scene().assets.values))
         }
     }
+
+    @Test fun `perspective projection ray round-trips at large coordinates and fit keeps all corners visible`() {
+        val camera = Camera3D(
+            target = Point3D(1e9, -1e9, 250.0),
+            azimuth = -48.0,
+            elevation = 27.5,
+            verticalSpan = 120.0,
+            projectionMode = CameraProjectionMode.PERSPECTIVE,
+            fovDegrees = 38.0,
+            orbitDistance = 200.0
+        )
+        val point = camera.target + camera.right * 15.0 + camera.up * -8.0 + camera.backward * -12.0
+        val screen = camera.project(point, 800, 600)
+        val ray = camera.ray(screen.first, screen.second, 800, 600, 300.0)
+        val t = (point - ray.origin).dot(ray.direction)
+        assertTrue(t > 0.0)
+        assertEquals(0.0, ray.pointAt(t).distanceTo(point), 1e-5)
+
+        val box = BoundingBox3D(Point3D(-20.0, -40.0, -5.0), Point3D(60.0, 50.0, 40.0))
+        for ((w, h) in listOf(400 to 900, 1200 to 500)) {
+            val fitted = camera.fit(box, w.toDouble() / h)
+            for (x in listOf(box.min.x, box.max.x)) for (y in listOf(box.min.y, box.max.y)) for (z in listOf(box.min.z, box.max.z)) {
+                val p = requireNotNull(fitted.projectOrNull(Point3D(x, y, z), w, h))
+                assertTrue("x=${p.first} outside 0..$w", p.first in 0.0..w.toDouble())
+                assertTrue("y=${p.second} outside 0..$h", p.second in 0.0..h.toDouble())
+            }
+        }
+        val toggled = camera.withProjectionMode(CameraProjectionMode.ORTHOGRAPHIC).withProjectionMode(CameraProjectionMode.PERSPECTIVE)
+        assertEquals(camera.effectiveDistance(), toggled.effectiveDistance(), 1e-6)
+        val rescaled = camera.rescaled(1.0 / 25.4).rescaled(25.4)
+        assertEquals(camera.effectiveDistance(), rescaled.effectiveDistance(), 1e-6)
+    }
+
+    @Test fun `picking respects presentation explode transforms without modifying scene`() {
+        val mesh = MeshAsset("tri", doubleArrayOf(-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0), intArrayOf(0, 1, 2))
+        val layers = listOf(CadLayer(name = "0"), CadLayer(name = "TOP"))
+        val scene = Model3DScene(
+            listOf(SceneNode3D("n", meshAssetId = "tri", layerName = "TOP", transform = Transform3D(Vector3D(0.0, 0.0, 10.0)))),
+            listOf(mesh),
+            layers
+        )
+        val presentation = ScenePresentationInput3D(progress = 1f, explodeFactor = 1f)
+        val disp = ScenePresentation3D.displayedNodeTransform(scene, "n", presentation)
+        assertTrue(disp.explodeOffsetZ > 0.0)
+        val hitDisplayedZ = Ray3D(Point3D(0.0, 0.0, 20.0 + disp.explodeOffsetZ), Vector3D(0.0, 0.0, -1.0))
+        assertEquals("n", ScenePicking3D.pick(scene, hitDisplayedZ, presentation = presentation))
+        val belowExploded = Ray3D(Point3D(0.0, 0.0, 10.0 + disp.explodeOffsetZ * 0.5), Vector3D(0.0, 0.0, -1.0))
+        assertNull("Exploded node must sit above original Z=10", ScenePicking3D.pick(scene, belowExploded, presentation = presentation))
+        assertEquals("n", ScenePicking3D.pick(scene, belowExploded, presentation = ScenePresentationInput3D(1f, 0f)))
+        assertEquals(10.0, scene.worldTransform("n").translation.z, 0.0)
+    }
 }

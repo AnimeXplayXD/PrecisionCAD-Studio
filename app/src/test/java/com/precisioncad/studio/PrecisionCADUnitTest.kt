@@ -1411,7 +1411,7 @@ class PrecisionCADUnitTest {
         assertFalse(commandDeck.isRearCardVisible)
         assertFalse(commandDeck.isRearCardRevealed)
 
-        // 2. Verify root version.properties (1.18.4, VERSION_CODE>=31), static CI versioning, and gradle-wrapper.properties (9.8.2)
+        // 2. Verify root version.properties (1.18.5, VERSION_CODE>=34), static CI versioning, and gradle-wrapper.properties (9.8.2)
         val repoRoot = java.io.File("..").takeIf { java.io.File(it, "version.properties").exists() }
             ?: java.io.File(".")
         val versionPropsFile = java.io.File(repoRoot, "version.properties")
@@ -1421,9 +1421,9 @@ class PrecisionCADUnitTest {
             }
             assertEquals("1", vProps.getProperty("VERSION_MAJOR"))
             assertEquals("18", vProps.getProperty("VERSION_MINOR"))
-            assertEquals("4", vProps.getProperty("VERSION_PATCH"))
+            assertEquals("5", vProps.getProperty("VERSION_PATCH"))
             val vCode = vProps.getProperty("VERSION_CODE", "0").toInt()
-            assertTrue(vCode >= 31)
+            assertTrue(vCode >= 34)
         }
         val appGradleFile = java.io.File(repoRoot, "app/build.gradle.kts")
         if (appGradleFile.exists()) {

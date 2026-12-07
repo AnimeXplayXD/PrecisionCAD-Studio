@@ -78,8 +78,9 @@ requirements governing forks and redistributions.
 4. THIRD-PARTY SOFTWARE & FONT ATTRIBUTIONS
 ================================================================================
 
-This software includes third-party open-source libraries (licensed under the
-Apache License, Version 2.0) and bundled Google Fonts (Space Grotesk, Inter, and
-JetBrains Mono, licensed under the SIL Open Font License, Version 1.1). Complete
-copyright notices and license mappings are documented in THIRD_PARTY_NOTICES.md
-and third_party_licenses/OFL-1.1.txt.
+This software includes third-party open-source libraries (including AndroidX,
+Kotlin, Moshi/Okio, and Google Filament `filament-android`, licensed under the
+Apache License, Version 2.0) and bundled Google Fonts (Space Grotesk, Inter,
+and JetBrains Mono, licensed under the SIL Open Font License, Version 1.1).
+Complete copyright notices and license mappings are documented in
+THIRD_PARTY_NOTICES.md and third_party_licenses/OFL-1.1.txt.
